@@ -294,6 +294,17 @@ impl PageInner {
 }
 
 impl Page {
+    /// The browser connection, for sending raw CDP commands with
+    /// [`Page::session`] and reading events through `Cdp::subscribe`.
+    pub fn cdp(&self) -> &Cdp {
+        &self.inner.cdp
+    }
+
+    /// The flat CDP session id of this tab.
+    pub fn session(&self) -> &str {
+        &self.inner.session
+    }
+
     /// Attaches to a page target, enables the domains the agent needs and
     /// installs the settle observer.
     ///

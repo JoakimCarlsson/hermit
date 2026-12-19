@@ -243,6 +243,8 @@ diff): `navigate`, `click`, `click_at`, `hover`, `type_text`, `fill`, `select`,
 `find`, `grep`, `read_content`, `eval`, `text`, `url`, `screenshot`, `pdf`.
 On `Browser`: `tabs`, `open`, `close`, `select`, `page`, `active`,
 `set_download_dir`, `download_dir`, `downloads`.
+`Page::cdp()` and `Page::session()` expose the raw CDP handle and flat session id for embedders.
+
 
 * `click`/`hover` scroll the element into view and use the centre of its box
   model with real `Input.dispatchMouseEvent` events (the three events of a
