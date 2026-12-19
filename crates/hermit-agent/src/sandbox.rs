@@ -1,0 +1,435 @@
+//! The `run` sandbox: an async JavaScript script executed in QuickJS with
+//! `page` and `browser` handles whose methods map to the page actions.
+//!
+//! One wall-clock budget covers the whole script (an interrupt handler stops
+//! busy loops, a timeout stops never-resolving awaits) and the JS heap is
+//! limited to [`MEMORY_LIMIT`] bytes. Scripts get back small summaries of
+//! each action, not diffs; [`run`] attaches a single final diff of the active
+//! page versus before the script.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rquickjs::prelude::Async;
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Promise};
+use serde_json::{Value, json};
+
+use crate::actions::{ScrollOptions, WaitOptions};
+use crate::browser::Browser;
+use crate::cdp::lock;
+use crate::error::{Error, Result};
+use crate::page::{Mark, Outcome};
+use crate::snapshot::SnapshotOptions;
+
+/// Heap limit of the sandbox runtime in bytes (64 MiB).
+pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Default wall-clock budget of a script.
+pub const DEFAULT_BUDGET: Duration = Duration::from_secs(30);
+
+/// JavaScript stack limit of the sandbox in bytes.
+const STACK_LIMIT: usize = 512 * 1024;
+
+/// Script defining `page`, `browser` and `log` on top of the native bridge.
+const PRELUDE: &str = r#"
+(() => {
+  const call = globalThis.__call;
+  const emit = globalThis.__log;
+  delete globalThis.__call;
+  delete globalThis.__log;
+  const invoke = async (name, args) => {
+    const r = JSON.parse(await call(name, JSON.stringify(args === undefined ? null : args)));
+    if (r.error !== undefined) throw new Error(r.error);
+    return r.ok;
+  };
+  const opts = (v, key) => (v !== null && typeof v === 'object' && !Array.isArray(v)) ? v : (v === undefined ? {} : { [key]: v });
+  const handle = (tab) => {
+    const h = {
+      navigate: (url) => invoke('navigate', { tab, url }),
+      click: (ref) => invoke('click', { tab, ref }),
+      hover: (ref) => invoke('hover', { tab, ref }),
+      type: (ref, text) => invoke('type', { tab, ref, text }),
+      fill: (ref, text) => invoke('fill', { tab, ref, text }),
+      select: (ref, value) => invoke('select_option', { tab, ref, value }),
+      press: (key, o) => invoke('press', Object.assign({ tab, key }, Array.isArray(o) ? { modifiers: o } : (o || {}))),
+      scroll: (o) => invoke('scroll', Object.assign({ tab }, opts(o, 'direction'))),
+      waitFor: (o) => invoke('wait_for', Object.assign({ tab }, opts(o, 'text'))),
+      snapshot: (o) => invoke('snapshot', Object.assign({ tab }, o || {})),
+      find: (o) => invoke('find', Object.assign({ tab }, o || {})),
+      url: () => invoke('url', { tab }),
+      text: () => invoke('text', { tab }),
+      evaluate: (js) => invoke('evaluate', { tab, js }),
+    };
+    h.wait_for = h.waitFor;
+    return h;
+  };
+  globalThis.page = handle(null);
+  globalThis.browser = {
+    tabs: () => invoke('tabs', {}),
+    open: (url) => invoke('open', { url }),
+    close: (id) => invoke('close', { id }),
+    select: (id) => invoke('select', { id }),
+    page: (id) => handle(id),
+  };
+  const fmt = (a) => a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' ');
+  globalThis.log = (...a) => emit(fmt(a));
+  globalThis.console = { log: globalThis.log, info: globalThis.log, warn: globalThis.log, error: globalThis.log };
+})();
+"#;
+
+/// Limits of one script run.
+#[derive(Clone, Debug)]
+pub struct RunOptions {
+    /// Wall-clock budget for the whole script.
+    pub budget: Duration,
+    /// JS heap limit in bytes.
+    pub memory_limit: usize,
+}
+
+impl Default for RunOptions {
+    /// 30 s budget and a 64 MiB heap.
+    fn default() -> Self {
+        Self {
+            budget: DEFAULT_BUDGET,
+            memory_limit: MEMORY_LIMIT,
+        }
+    }
+}
+
+/// What a script run produced.
+#[derive(Clone, Debug)]
+pub struct RunOutcome {
+    /// The script's return value as JSON, `None` when it failed.
+    pub value: Option<Value>,
+    /// Lines passed to `log(...)`.
+    pub logs: Vec<String>,
+    /// Failure description (exception, budget or memory exceeded).
+    pub error: Option<String>,
+    /// Final diff of the active page versus before the script.
+    pub outcome: Option<Outcome>,
+    /// Milliseconds the script took.
+    pub elapsed_ms: u64,
+}
+
+impl RunOutcome {
+    /// Renders result, logs, error and final diff as response text.
+    pub fn render(&self) -> String {
+        let mut out = Vec::new();
+        match (&self.error, &self.value) {
+            (Some(e), _) => out.push(format!("error: {e}")),
+            (None, Some(v)) => out.push(format!("result: {v}")),
+            (None, None) => out.push("result: null".to_string()),
+        }
+        if !self.logs.is_empty() {
+            out.push("logs:".to_string());
+            out.extend(self.logs.iter().map(|l| format!("  {l}")));
+        }
+        if let Some(o) = &self.outcome {
+            if o.url_changed {
+                out.push(format!("url: {}", o.url));
+            }
+            for d in &o.dialogs {
+                out.push(format!(
+                    "dialog: {} {:?} -> {}",
+                    d.kind,
+                    d.message,
+                    if d.accepted { "accepted" } else { "dismissed" }
+                ));
+            }
+            out.push(o.diff.render());
+        }
+        out.join("\n")
+    }
+}
+
+/// Reads a required string argument.
+fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::InvalidArgument(format!("missing string argument {key:?}")))
+}
+
+/// Reads an optional string argument (`null` counts as absent).
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+/// Condenses an action outcome into the small value scripts receive.
+fn summary(o: &Outcome) -> Value {
+    json!({"message": o.message})
+}
+
+/// Executes one bridge call from the script.
+///
+/// # Errors
+/// Propagates action errors, which reach the script as exceptions.
+async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> {
+    let tab = opt_str(args, "tab");
+    match name {
+        "tabs" => Ok(serde_json::to_value(browser.tabs().await?)?),
+        "open" => {
+            let page = browser
+                .open_quick(opt_str(args, "url").unwrap_or(""))
+                .await?;
+            Ok(json!({"id": page.id()}))
+        }
+        "close" => {
+            browser.close(arg_str(args, "id")?).await?;
+            Ok(Value::Null)
+        }
+        "select" => {
+            browser.select(arg_str(args, "id")?).await?;
+            Ok(Value::Null)
+        }
+        _ => {
+            let page = browser.page(tab).await?;
+            let quick = page.quick();
+            let page = &page;
+            match name {
+                "navigate" => Ok(summary(&quick.navigate(arg_str(args, "url")?).await?)),
+                "click" => Ok(summary(&quick.click(arg_str(args, "ref")?).await?)),
+                "hover" => Ok(summary(&quick.hover(arg_str(args, "ref")?).await?)),
+                "type" => Ok(summary(
+                    &quick
+                        .type_text(opt_str(args, "ref"), arg_str(args, "text")?)
+                        .await?,
+                )),
+                "fill" => Ok(summary(
+                    &quick
+                        .fill(arg_str(args, "ref")?, arg_str(args, "text")?)
+                        .await?,
+                )),
+                "select_option" => Ok(summary(
+                    &quick
+                        .select(arg_str(args, "ref")?, arg_str(args, "value")?)
+                        .await?,
+                )),
+                "press" => {
+                    let modifiers: Vec<String> = args
+                        .get("modifiers")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(summary(
+                        &quick
+                            .press(arg_str(args, "key")?, &modifiers, opt_str(args, "ref"))
+                            .await?,
+                    ))
+                }
+                "scroll" => Ok(summary(
+                    &quick
+                        .scroll(&ScrollOptions {
+                            reference: opt_str(args, "ref").map(str::to_string),
+                            direction: opt_str(args, "direction").map(str::to_string),
+                            amount: args.get("amount").and_then(Value::as_f64),
+                        })
+                        .await?,
+                )),
+                "wait_for" => Ok(summary(
+                    &quick
+                        .wait_for(&WaitOptions {
+                            text: opt_str(args, "text").map(str::to_string),
+                            selector: opt_str(args, "selector").map(str::to_string),
+                            reference: opt_str(args, "ref").map(str::to_string),
+                            gone: args.get("gone").and_then(Value::as_bool).unwrap_or(false),
+                            timeout_ms: args
+                                .get("timeout")
+                                .or_else(|| args.get("timeout_ms"))
+                                .and_then(Value::as_u64),
+                        })
+                        .await?,
+                )),
+                "snapshot" => {
+                    page.flush_settle().await;
+                    let opts = SnapshotOptions {
+                        interactive: args
+                            .get("interactive")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        max_depth: args
+                            .get("maxDepth")
+                            .or_else(|| args.get("max_depth"))
+                            .and_then(Value::as_u64)
+                            .map(|d| d as usize),
+                    };
+                    Ok(json!(page.snapshot(opts).await?.text()))
+                }
+                "find" => {
+                    page.flush_settle().await;
+                    let r = page
+                        .find(
+                            opt_str(args, "role"),
+                            opt_str(args, "name"),
+                            args.get("exact").and_then(Value::as_bool).unwrap_or(false),
+                            args.get("nth").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        )
+                        .await?;
+                    Ok(json!(r))
+                }
+                "url" => {
+                    page.flush_settle().await;
+                    Ok(json!(page.url().await?))
+                }
+                "text" => {
+                    page.flush_settle().await;
+                    Ok(json!(page.text().await?))
+                }
+                "evaluate" => {
+                    page.flush_settle().await;
+                    page.eval(arg_str(args, "js")?).await
+                }
+                other => Err(Error::InvalidArgument(format!("unknown call {other}"))),
+            }
+        }
+    }
+}
+
+/// Runs the bridge call `name` with JSON `args` and returns a JSON envelope:
+/// `{"ok": value}` or `{"error": message}`.
+async fn bridge(browser: &Browser, name: &str, args: &str) -> String {
+    let parsed: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    match dispatch(browser, name, &parsed).await {
+        Ok(v) => json!({"ok": v}).to_string(),
+        Err(e) => json!({"error": e.to_string()}).to_string(),
+    }
+}
+
+/// Evaluates the script inside a fresh runtime and returns its JSON result
+/// text, or an error description.
+async fn execute(
+    browser: Browser,
+    script: String,
+    opts: RunOptions,
+    logs: Arc<Mutex<Vec<String>>>,
+) -> std::result::Result<String, String> {
+    let rt = AsyncRuntime::new().map_err(|e| e.to_string())?;
+    rt.set_memory_limit(opts.memory_limit).await;
+    rt.set_max_stack_size(STACK_LIMIT).await;
+    let deadline = Instant::now() + opts.budget;
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)))
+        .await;
+    let ctx = AsyncContext::full(&rt).await.map_err(|e| e.to_string())?;
+    let run = ctx.async_with(async move |ctx: Ctx<'_>| {
+        let call_browser = browser.clone();
+        let call = Function::new(
+            ctx.clone(),
+            Async(move |name: String, args: String| {
+                let b = call_browser.clone();
+                async move { bridge(&b, &name, &args).await }
+            }),
+        )
+        .catch(&ctx)
+        .map_err(|e| e.to_string())?;
+        let sink = logs.clone();
+        let log = Function::new(ctx.clone(), move |line: String| {
+            lock(&sink).push(line);
+        })
+        .catch(&ctx)
+        .map_err(|e| e.to_string())?;
+        let globals = ctx.globals();
+        globals
+            .set("__call", call)
+            .and_then(|_| globals.set("__log", log))
+            .catch(&ctx)
+            .map_err(|e| e.to_string())?;
+        ctx.eval::<(), _>(PRELUDE)
+            .catch(&ctx)
+            .map_err(|e| e.to_string())?;
+        let source = format!(
+            "(async () => {{\n{script}\n}})().then(v => JSON.stringify(v === undefined ? null : v))"
+        );
+        let promise: Promise = ctx
+            .eval(source.as_str())
+            .catch(&ctx)
+            .map_err(|e| e.to_string())?;
+        promise
+            .into_future::<String>()
+            .await
+            .catch(&ctx)
+            .map_err(|e| e.to_string())
+    });
+    let timed = tokio::time::timeout(opts.budget + Duration::from_millis(250), run).await;
+    match timed {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => Err(format!("{e:?}")),
+        Err(_) => Err(String::new()),
+    }
+}
+
+/// Runs a JavaScript script against the browser.
+///
+/// The script is the body of an `async` function: it may `await` and
+/// `return` a JSON-serialisable value. In scope: `page` (active tab),
+/// `browser`, `log(...)`. See `docs/agent.md` for the API.
+///
+/// Budget, memory and script errors are reported in
+/// [`RunOutcome::error`], not as `Err`; the final diff is still attached.
+///
+/// # Errors
+/// Fails only when no tab is available or the sandbox thread panics.
+pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<RunOutcome> {
+    let page = browser.active().await?;
+    let mark = page.mark();
+    let start_tab = page.id().to_string();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let started = Instant::now();
+    let handle = tokio::runtime::Handle::current();
+    let (b, s, o, l) = (
+        browser.clone(),
+        script.to_string(),
+        opts.clone(),
+        logs.clone(),
+    );
+    let joined = tokio::task::spawn_blocking(move || handle.block_on(execute(b, s, o, l))).await;
+    let raw = joined.map_err(|e| Error::Script(format!("sandbox thread failed: {e}")))?;
+    let elapsed = started.elapsed();
+    let budget_hit = elapsed >= opts.budget;
+    let (value, error) = match raw {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) => (Some(v), None),
+            Err(e) => (None, Some(format!("result is not JSON: {e}"))),
+        },
+        Err(e) if budget_hit => (
+            None,
+            Some(format!(
+                "script exceeded the wall-clock budget of {} ms{}",
+                opts.budget.as_millis(),
+                if e.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({e})")
+                }
+            )),
+        ),
+        Err(e) => (None, Some(e)),
+    };
+    let outcome = final_outcome(browser, &mark, &start_tab).await;
+    let logs = lock(&logs).clone();
+    Ok(RunOutcome {
+        value,
+        logs,
+        error,
+        outcome,
+        elapsed_ms: elapsed.as_millis() as u64,
+    })
+}
+
+/// Settles and diffs the active page against the pre-script mark; when the
+/// active tab changed, returns a full snapshot of the new tab.
+async fn final_outcome(browser: &Browser, mark: &Mark, start_tab: &str) -> Option<Outcome> {
+    let page = browser.active().await.ok()?;
+    let base = if page.id() == start_tab {
+        mark.clone()
+    } else {
+        Mark::empty()
+    };
+    page.flush_settle().await;
+    page.finish(&base, "script finished".into(), None, None)
+        .await
+        .ok()
+}
