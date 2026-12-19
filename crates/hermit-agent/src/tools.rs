@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::actions::{ScrollOptions, WaitOptions};
 use crate::browser::Browser;
 use crate::content::{GrepOver, ReadFormat};
+use crate::definitions::{self, Profile};
 use crate::diff::DiffMode;
 use crate::downloads;
 use crate::error::{Error, Result};
@@ -28,12 +29,6 @@ use crate::snapshot::SnapshotOptions;
 
 /// Longest script budget a caller may request, in milliseconds.
 const MAX_RUN_MS: u64 = 600_000;
-
-/// Tools whose responses carry a page change and so accept `diff`.
-const DIFF_TOOLS: &[&str] = &[
-    "navigate", "click", "hover", "type", "fill", "select", "press", "scroll", "wait_for",
-    "tab_open", "run", "check", "drag", "upload",
-];
 
 /// Definition of one tool for a tool-listing transport.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,30 +90,6 @@ pub fn with_footer(body: &str) -> (String, usize) {
         n = want;
     }
     (format!("{body}\n[~{n} tokens]"), n)
-}
-
-/// Builds a JSON Schema object from `(name, type, description)` properties.
-fn schema(props: &[(&str, &str, &str)], required: &[&str]) -> Value {
-    let mut p = serde_json::Map::new();
-    for (name, ty, desc) in props {
-        let mut spec = if *ty == "string[]" {
-            json!({"type": "array", "items": {"type": "string"}})
-        } else {
-            json!({"type": ty})
-        };
-        spec["description"] = json!(desc);
-        p.insert((*name).to_string(), spec);
-    }
-    json!({"type": "object", "properties": p, "required": required})
-}
-
-/// Builds a tool definition.
-fn def(name: &str, description: &str, input_schema: Value) -> ToolDef {
-    ToolDef {
-        name: name.into(),
-        description: description.into(),
-        input_schema,
-    }
 }
 
 /// Serde default for options that are on unless switched off.
@@ -445,217 +416,17 @@ impl ToolSet {
         &self.browser
     }
 
-    /// The tool definitions, with terse descriptions.
+    /// The definitions of every tool (see [`Profile::Full`]).
     pub fn definitions() -> Vec<ToolDef> {
-        let tab = ("tab", "string", "tab id (default active)");
-        let r = ("ref", "string", "element ref like e5");
-        let mut defs = vec![
-            def(
-                "snapshot",
-                "Accessibility snapshot of the page: lines `- role \"name\" [ref=eN]`.",
-                schema(
-                    &[
-                        (
-                            "interactive",
-                            "boolean",
-                            "controls+headings only (default true); false = full tree",
-                        ),
-                        ("max_depth", "integer", "depth limit"),
-                        tab,
-                    ],
-                    &[],
-                ),
-            ),
-            def(
-                "navigate",
-                "Go to a URL; returns the page snapshot.",
-                schema(&[("url", "string", "URL"), tab], &["url"]),
-            ),
-            def(
-                "click",
-                "Click an element (ref) or a point (x, y); returns the page diff.",
-                schema(
-                    &[
-                        r,
-                        ("x", "number", "viewport x, with y"),
-                        ("y", "number", "viewport y"),
-                        tab,
-                    ],
-                    &[],
-                ),
-            ),
-            def(
-                "type",
-                "Type text key by key into an element or the focused one.",
-                schema(&[r, ("text", "string", "text"), tab], &["text"]),
-            ),
-            def(
-                "fill",
-                "Replace an input's value, firing input/change.",
-                schema(&[r, ("text", "string", "value"), tab], &["ref", "text"]),
-            ),
-            def(
-                "select",
-                "Choose a <select> option by value or label.",
-                schema(
-                    &[r, ("value", "string", "value or label"), tab],
-                    &["ref", "value"],
-                ),
-            ),
-            def(
-                "press",
-                "Press a key or chord, e.g. Enter, Control+a.",
-                schema(
-                    &[
-                        ("key", "string", "key or chord"),
-                        ("modifiers", "string[]", "extra modifiers"),
-                        r,
-                        tab,
-                    ],
-                    &["key"],
-                ),
-            ),
-            def(
-                "scroll",
-                "Scroll an element into view or the page up/down/left/right/top/bottom.",
-                schema(
-                    &[
-                        r,
-                        ("direction", "string", "up|down|left|right|top|bottom"),
-                        ("amount", "number", "pixels"),
-                        tab,
-                    ],
-                    &[],
-                ),
-            ),
-            def(
-                "hover",
-                "Move the pointer over an element.",
-                schema(&[r, tab], &["ref"]),
-            ),
-            def(
-                "wait_for",
-                "Wait for text, a CSS selector or a ref (or its absence with gone).",
-                schema(
-                    &[
-                        ("text", "string", "visible text"),
-                        ("selector", "string", "CSS selector"),
-                        r,
-                        ("gone", "boolean", "wait until absent"),
-                        ("timeout_ms", "integer", "default 5000"),
-                        tab,
-                    ],
-                    &[],
-                ),
-            ),
-            def(
-                "tab_open",
-                "Open a new tab (becomes active).",
-                schema(&[("url", "string", "URL")], &[]),
-            ),
-            def(
-                "tab_close",
-                "Close a tab.",
-                schema(&[("id", "string", "tab id")], &["id"]),
-            ),
-            def("tab_list", "List tabs.", schema(&[], &[])),
-            def(
-                "screenshot",
-                "PNG screenshot (only when asked).",
-                schema(&[("full_page", "boolean", "whole page"), tab], &[]),
-            ),
-            def(
-                "grep",
-                "Regex (case-insensitive) over snapshot lines (full tree, refs kept) or page text; max 100 matches.",
-                schema(
-                    &[
-                        ("pattern", "string", "regex"),
-                        ("over", "string", "snapshot (default)|text"),
-                        ("limit", "integer", "max matches, default 100"),
-                        tab,
-                    ],
-                    &["pattern"],
-                ),
-            ),
-            def(
-                "read",
-                "Page content as text, markdown or links; large results are stored.",
-                schema(
-                    &[
-                        ("format", "string", "text (default)|markdown|links"),
-                        ("selector", "string", "CSS selector, default whole page"),
-                        ("max_chars", "integer", "cut the content here"),
-                        tab,
-                    ],
-                    &[],
-                ),
-            ),
-            def(
-                "evaluate",
-                "Run JavaScript in the page; returns its JSON result.",
-                schema(&[("js", "string", "expression"), tab], &["js"]),
-            ),
-            def(
-                "check",
-                "Set a checkbox, radio or switch to checked or unchecked.",
-                schema(&[r, ("checked", "boolean", "default true"), tab], &["ref"]),
-            ),
-            def(
-                "drag",
-                "Drag one element onto another.",
-                schema(
-                    &[
-                        ("from", "string", "source ref"),
-                        ("to", "string", "target ref"),
-                        tab,
-                    ],
-                    &["from", "to"],
-                ),
-            ),
-            def(
-                "upload",
-                "Put files into a file input.",
-                schema(
-                    &[r, ("paths", "string[]", "file paths"), tab],
-                    &["ref", "paths"],
-                ),
-            ),
-            def(
-                "pdf",
-                "Save the page as a PDF; returns the path.",
-                schema(&[("path", "string", "default: download dir"), tab], &[]),
-            ),
-            def(
-                "run",
-                "Run an async JS script: page.{navigate,click,fill,type,select,press,scroll,hover,waitFor,snapshot,find,url,text,evaluate}, browser.{tabs,open,close,select}, log(). Return JSON.",
-                schema(
-                    &[
-                        ("script", "string", "async function body"),
-                        ("timeout_ms", "integer", "budget, default 30000"),
-                    ],
-                    &["script"],
-                ),
-            ),
-            def(
-                "read_output",
-                "Read a slice of a stored large output.",
-                schema(
-                    &[
-                        ("id", "string", "output id"),
-                        ("offset", "integer", "byte offset"),
-                        ("limit", "integer", "max bytes"),
-                    ],
-                    &["id"],
-                ),
-            ),
-        ];
-        for d in &mut defs {
-            if DIFF_TOOLS.contains(&d.name.as_str()) {
-                d.input_schema["properties"]["diff"] =
-                    json!({"type": "string", "enum": ["full", "summary", "none"]});
-            }
-        }
-        defs
+        Self::definitions_for(Profile::Full)
+    }
+
+    /// The tool definitions of a [`Profile`]: every tool with terse
+    /// descriptions, or just `run` and `read_output` with a complete
+    /// reference of the sandbox in the `run` description. Every tool can be
+    /// called whatever profile was listed.
+    pub fn definitions_for(profile: Profile) -> Vec<ToolDef> {
+        definitions::definitions(profile)
     }
 
     /// Calls a tool by name with a JSON arguments object.

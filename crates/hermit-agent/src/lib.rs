@@ -11,6 +11,7 @@ pub mod browser;
 pub mod cdp;
 mod clickable;
 pub mod content;
+pub mod definitions;
 pub mod diff;
 pub mod downloads;
 pub mod error;
@@ -26,6 +27,7 @@ pub mod tools;
 
 pub use actions::{ScrollOptions, WaitOptions};
 pub use browser::{Browser, TabInfo};
+pub use definitions::Profile;
 pub use diff::{Diff, DiffMode};
 pub use error::{Error, Result};
 pub use page::{Dialog, DialogPolicy, Mark, Outcome, Page};

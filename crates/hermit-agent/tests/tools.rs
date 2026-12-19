@@ -5,7 +5,7 @@ mod common;
 use common::{Env, ref_in};
 use hermit_agent::cdp::resolve_endpoint;
 use hermit_agent::tools::estimate_tokens;
-use hermit_agent::{Error, ToolOptions, ToolSet};
+use hermit_agent::{Error, Profile, ToolOptions, ToolSet};
 use serde_json::json;
 
 /// Every response ends with a footer matching its token estimate.
@@ -14,15 +14,100 @@ fn check_tokens(text: &str, tokens: usize) {
     assert!(text.ends_with(&format!("[~{tokens} tokens]")), "{text}");
 }
 
-/// Definitions are terse and complete.
+/// Total size of definitions as a listing carries them, in estimated tokens.
+fn listing_tokens(defs: &[hermit_agent::ToolDef]) -> usize {
+    let listing: Vec<serde_json::Value> = defs
+        .iter()
+        .map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.input_schema}))
+        .collect();
+    serde_json::to_string(&listing).unwrap().len() / 3
+}
+
+/// Definitions are terse and complete, and the full listing stays small.
 #[test]
 fn definitions_are_terse() {
     let defs = ToolSet::definitions();
+    assert_eq!(defs, ToolSet::definitions_for(Profile::Full));
     assert_eq!(defs.len(), 23);
     for d in &defs {
         assert!(d.description.len() < 260, "{} is too wordy", d.name);
         assert_eq!(d.input_schema["type"], "object");
     }
+    assert!(listing_tokens(&defs) < 2100, "{}", listing_tokens(&defs));
+    for name in [
+        "navigate", "click", "hover", "type", "fill", "select", "press", "scroll", "wait_for",
+        "tab_open", "run", "check", "drag", "upload",
+    ] {
+        let d = defs.iter().find(|d| d.name == name).unwrap();
+        assert_eq!(
+            d.input_schema["properties"]["diff"]["enum"],
+            json!(["full", "summary", "none"]),
+            "{name}"
+        );
+    }
+}
+
+/// The run profile lists only `run` and `read_output`, and the `run`
+/// description alone documents every sandbox call.
+#[test]
+fn run_profile_is_self_contained() {
+    let defs = ToolSet::definitions_for(Profile::Run);
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["run", "read_output"]);
+    let reference = &defs[0].description;
+    for call in [
+        "page.navigate",
+        "click(",
+        "hover(",
+        "type(",
+        "fill(",
+        "select(",
+        "check(",
+        "press(",
+        "scroll(",
+        "drag(",
+        "upload(",
+        "waitFor(",
+        "snapshot(",
+        "find(",
+        "grep(",
+        "read(",
+        "url()",
+        "text()",
+        "evaluate(",
+        "pdf(",
+        "downloads()",
+        "browser.tabs()",
+        "open(",
+        "close(",
+        "select(id)",
+        "page(id)",
+        "log(",
+        "read_output",
+        "clickable",
+    ] {
+        assert!(reference.contains(call), "run reference misses {call}");
+    }
+    assert!(listing_tokens(&defs) < 600, "{}", listing_tokens(&defs));
+    assert!(listing_tokens(&defs) * 3 < listing_tokens(&ToolSet::definitions()) * 2);
+}
+
+/// Every listed tool is callable: a call without arguments fails on its
+/// arguments or the page, never as an unknown tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_listed_tool_is_known() {
+    let env = Env::at("basic.html").await;
+    let tools = ToolSet::from_browser(env.browser.clone(), ToolOptions::default());
+    let skipped = ["pdf", "tab_open"];
+    for d in ToolSet::definitions()
+        .into_iter()
+        .filter(|d| !skipped.contains(&d.name.as_str()))
+    {
+        if let Err(Error::InvalidArgument(m)) = tools.call(&d.name, json!({})).await {
+            assert!(!m.contains("unknown tool"), "{} is not callable", d.name);
+        }
+    }
+    env.close().await;
 }
 
 /// A full session through the tool layer, with token estimates on every response.

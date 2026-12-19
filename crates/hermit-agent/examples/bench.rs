@@ -14,6 +14,7 @@ mod common;
 use std::time::Instant;
 
 use common::{Env, ref_in};
+use hermit_agent::definitions::Profile;
 use hermit_agent::{ToolOptions, ToolSet};
 use serde_json::{Value, json};
 
@@ -23,20 +24,54 @@ const DEFAULT_PAGES: &[&str] = &[
     "https://en.wikipedia.org/wiki/Rust_(programming_language)",
 ];
 
-/// Prints the estimated token size of the tool definitions.
-fn defs() {
+/// The tools that existed before the profiles and the new tools, for
+/// comparing definition sizes like for like.
+const ORIGINAL_TOOLS: &[&str] = &[
+    "snapshot",
+    "navigate",
+    "click",
+    "type",
+    "fill",
+    "select",
+    "press",
+    "scroll",
+    "hover",
+    "wait_for",
+    "tab_open",
+    "tab_close",
+    "tab_list",
+    "screenshot",
+    "run",
+    "read_output",
+];
+
+/// Prints the size of a list of tool definitions as an MCP listing carries them.
+fn print_size(label: &str, defs: &[hermit_agent::ToolDef]) {
     let json = serde_json::to_string(
-        &ToolSet::definitions()
+        &defs
             .iter()
             .map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.input_schema}))
             .collect::<Vec<_>>(),
     )
     .expect("definitions serialize");
     println!(
-        "definitions: {} bytes, ~{} tokens",
+        "{label:<14} {:>2} tools, {} bytes, ~{} tokens",
+        defs.len(),
         json.len(),
         json.len() / 3
     );
+}
+
+/// Prints the estimated token size of the tool definitions of each profile.
+fn defs() {
+    let full = ToolSet::definitions_for(Profile::Full);
+    print_size("full", &full);
+    let original: Vec<_> = full
+        .into_iter()
+        .filter(|d| ORIGINAL_TOOLS.contains(&d.name.as_str()))
+        .collect();
+    print_size("full (original)", &original);
+    print_size("run", &ToolSet::definitions_for(Profile::Run));
 }
 
 /// Prints the interactive `navigate` response size of each URL.
