@@ -100,14 +100,77 @@ fn next_batch(queue: &Receiver<Item>) -> Option<(Vec<HelperMessage>, bool)> {
     Some((merged, stop))
 }
 
+/// Keeps every message back until `ready` has gone out, so that `ready` is
+/// always the first message on the wire whatever order the browser's own
+/// threads queued things in.
+#[derive(Debug, Default)]
+struct ReadyGate {
+    /// Messages waiting for `ready`, frames merged.
+    held: Vec<HelperMessage>,
+    /// True once `ready` or `closed` has been seen.
+    open: bool,
+}
+
+impl ReadyGate {
+    /// Takes one message and returns what may be written now, in order.
+    ///
+    /// Before the gate opens every message is held. `ready` opens it and is
+    /// returned first, followed by the held messages; `closed` opens it too,
+    /// so a helper that shuts down before it is ready still reports why.
+    fn admit(&mut self, message: HelperMessage) -> Vec<HelperMessage> {
+        if self.open {
+            return vec![message];
+        }
+        match message {
+            HelperMessage::Ready(_) => {
+                self.open = true;
+                let mut out = vec![message];
+                out.append(&mut self.held);
+                out
+            }
+            HelperMessage::Closed(_) => {
+                self.open = true;
+                let mut out = std::mem::take(&mut self.held);
+                out.push(message);
+                out
+            }
+            HelperMessage::Frame(newer) => {
+                match self.held.last_mut() {
+                    Some(HelperMessage::Frame(older)) => *older = merge_frames(older, newer),
+                    _ => self.held.push(HelperMessage::Frame(newer)),
+                }
+                Vec::new()
+            }
+            other => {
+                self.held.push(other);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Returns what is still held, for a writer that stops before `ready`.
+    fn drain(&mut self) -> Vec<HelperMessage> {
+        self.open = true;
+        std::mem::take(&mut self.held)
+    }
+}
+
 impl Output {
     /// Starts a writer thread that owns `sink`.
     #[must_use]
     pub fn start<W: Write + Send + 'static>(mut sink: W) -> Self {
         let (sender, queue) = mpsc::channel();
         let thread = thread::spawn(move || {
+            let mut gate = ReadyGate::default();
             while let Some((batch, stop)) = next_batch(&queue) {
-                for message in batch {
+                let mut writable: Vec<HelperMessage> = batch
+                    .into_iter()
+                    .flat_map(|message| gate.admit(message))
+                    .collect();
+                if stop {
+                    writable.extend(gate.drain());
+                }
+                for message in writable {
                     if protocol::write_helper(&mut sink, &message).is_err() {
                         return;
                     }
@@ -247,5 +310,64 @@ mod tests {
         let bytes = sink.0.lock().unwrap().clone();
         let message = read_helper(&mut io::Cursor::new(bytes)).unwrap().unwrap();
         assert!(matches!(message, HelperMessage::Closed(_)));
+    }
+
+    /// Builds a `ready` message for the gate tests.
+    fn ready() -> HelperMessage {
+        HelperMessage::Ready(crate::protocol::Ready {
+            protocol: crate::protocol::PROTOCOL_VERSION,
+            mode: crate::cli::Mode::Headless,
+            pid: 1,
+            cdp_port: 2,
+            cdp_endpoint: "http://127.0.0.1:2".into(),
+            ws_url: String::new(),
+            width: 1,
+            height: 1,
+        })
+    }
+
+    /// Messages queued before `ready` are written after it, in their order.
+    #[test]
+    fn ready_is_always_first_on_the_wire() {
+        let sink = Shared::default();
+        let output = Output::start(sink.clone());
+        let handle = output.handle();
+        handle.send(HelperMessage::Url(crate::protocol::UrlChange {
+            url: "about:blank".into(),
+        }));
+        handle.send(ready());
+        handle.send(HelperMessage::Closed(Closed {
+            reason: "done".into(),
+        }));
+        output.finish();
+        let bytes = sink.0.lock().unwrap().clone();
+        let mut cursor = io::Cursor::new(bytes);
+        let kinds: Vec<&str> = std::iter::from_fn(|| read_helper(&mut cursor).unwrap())
+            .map(|message| match message {
+                HelperMessage::Ready(_) => "ready",
+                HelperMessage::Url(_) => "url",
+                HelperMessage::Closed(_) => "closed",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["ready", "url", "closed"]);
+    }
+
+    /// A helper that stops before it is ready still writes what it held, then `closed`.
+    #[test]
+    fn closed_before_ready_flushes_held_messages() {
+        let mut gate = ReadyGate::default();
+        assert!(
+            gate.admit(HelperMessage::Url(crate::protocol::UrlChange {
+                url: "x".into()
+            }))
+            .is_empty()
+        );
+        let out = gate.admit(HelperMessage::Closed(Closed {
+            reason: "error".into(),
+        }));
+        assert!(matches!(out[0], HelperMessage::Url(_)));
+        assert!(matches!(out[1], HelperMessage::Closed(_)));
+        assert_eq!(gate.admit(ready()).len(), 1);
     }
 }

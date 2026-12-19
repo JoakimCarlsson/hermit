@@ -62,7 +62,10 @@ ignored by the reference decoder.
 | `0x05` | `url` | JSON |
 | `0x06` | `closed` | JSON |
 
-**`ready`** is the first message, sent once CDP answers and the browser exists:
+**`ready`** is the first message, sent once CDP answers and the browser exists
+(the helper's writer holds back every other message, such as an early `url`,
+until `ready` has gone out; a helper that shuts down first sends what it held
+and then `closed`):
 
 ```json
 {"protocol":1,"mode":"headless","pid":1234,"cdp_port":39105,

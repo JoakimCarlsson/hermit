@@ -263,12 +263,15 @@ fn stdin_eof_shuts_the_helper_down() {
         .arg(profile.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let first = protocol::read_helper(&mut stdout).unwrap().unwrap();
-    assert!(matches!(first, HelperMessage::Ready(_)));
+    assert!(
+        matches!(first, HelperMessage::Ready(_)),
+        "first message: {first:?}"
+    );
     drop(child.stdin.take());
     while protocol::read_helper(&mut stdout).unwrap().is_some() {}
     let status = child.wait().unwrap();
