@@ -180,14 +180,23 @@ impl Rendered {
     /// Names, values and other text are deliberately excluded, with two
     /// exceptions. Lines of role `text` contribute ref `0`: page scripts that
     /// rewrite `textContent` replace the text node, which would otherwise look
-    /// like a layout change. Live regions (`alert`, `alertdialog`, `status`)
-    /// contribute their whole line, because their text is an announcement.
+    /// like a layout change. Live regions (`alert`, `alertdialog`,
+    /// `status`) contribute their whole line, and so do the lines below them
+    /// (the full view shows an announcement as child text lines), because
+    /// their text is an announcement.
     pub fn signature(&self) -> Vec<(u32, &str, &str, usize, &str)> {
+        let mut live_root: Option<usize> = None;
         self.lines
             .iter()
             .map(|l| {
+                if live_root.is_some_and(|depth| l.depth <= depth) {
+                    live_root = None;
+                }
+                if live_root.is_none() && LIVE_ROLES.contains(&l.role.as_str()) {
+                    live_root = Some(l.depth);
+                }
                 let r = if l.role == "text" { 0 } else { l.ref_id };
-                let live = if LIVE_ROLES.contains(&l.role.as_str()) {
+                let live = if live_root.is_some() {
                     l.text.as_str()
                 } else {
                     ""

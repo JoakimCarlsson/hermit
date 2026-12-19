@@ -385,4 +385,32 @@ mod tests {
         assert_eq!(Diff::Unchanged.summarize(1, 1).render(), "no change");
         assert_eq!(Diff::Skipped.render(), "");
     }
+
+    /// Text below a live region counts as an announcement, so a change of it
+    /// is a diff even when the text node keeps its ref; text elsewhere stays quiet.
+    #[test]
+    fn live_region_children_are_announcements() {
+        let build = |status: &str, para: &str| {
+            let mut r = rendered(
+                "u",
+                &[
+                    (1, "status", "- status"),
+                    (2, "text", status),
+                    (3, "paragraph", "- paragraph"),
+                    (4, "text", para),
+                ],
+            );
+            r.lines[1].depth = 1;
+            r.lines[3].depth = 1;
+            r
+        };
+        let old = build("  - text \"Count 0\"", "  - text \"clock 1\"");
+        let clock = build("  - text \"Count 0\"", "  - text \"clock 2\"");
+        assert_eq!(compute(&old, &clock, None), Diff::Unchanged);
+        let announced = build("  - text \"Count 1\"", "  - text \"clock 1\"");
+        match compute(&old, &announced, None) {
+            Diff::Hunks(h) => assert!(h.contains("+  - text \"Count 1\""), "{h}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }
