@@ -1,0 +1,287 @@
+//! Command line parsing for `hermit-mcp`.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use hermit_engine::launcher::Mode;
+
+/// Port used by `--http` when no port is given.
+pub const DEFAULT_HTTP_PORT: u16 = 8808;
+
+/// Usage text printed by `--help`.
+pub const USAGE: &str = "\
+hermit-mcp: serve the hermit browser tools over the Model Context Protocol
+
+USAGE:
+    hermit-mcp [OPTIONS]
+
+TRANSPORT:
+    (default)            newline-delimited JSON-RPC on stdin/stdout, logs on stderr
+    --http [PORT]        Streamable HTTP on 127.0.0.1:PORT/mcp (default port 8808, 0 picks a free one)
+
+BROWSER:
+    --cdp ENDPOINT       attach to a running browser (http://127.0.0.1:PORT or ws://...), start nothing
+    --mode MODE          headless (default) or window; ignored with --cdp
+    --profile DIR        profile directory of the helper; ignored with --cdp
+    --helper PATH        path of the hermit helper binary; ignored with --cdp
+
+    -h, --help           print this text
+    -V, --version        print the version
+";
+
+/// How the MCP client talks to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// Newline-delimited JSON-RPC on stdin and stdout.
+    Stdio,
+    /// HTTP POST endpoint on the loopback interface, on this port.
+    Http(u16),
+}
+
+/// Where the browser comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserSource {
+    /// Attach to an existing CDP endpoint and start nothing.
+    Attach(String),
+    /// Start the hermit helper.
+    Launch(LaunchOptions),
+}
+
+/// Options for starting the hermit helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOptions {
+    /// Presentation mode of the browser.
+    pub mode: Mode,
+    /// Profile directory; the helper's default when `None`.
+    pub profile: Option<PathBuf>,
+    /// Helper binary; searched for when `None`.
+    pub helper: Option<PathBuf>,
+}
+
+/// A fully parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// The chosen transport.
+    pub transport: Transport,
+    /// The chosen browser source.
+    pub source: BrowserSource,
+}
+
+/// What the command line asks the program to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Serve with this configuration.
+    Serve(Config),
+    /// Print the usage text and exit.
+    Help,
+    /// Print the version and exit.
+    Version,
+}
+
+/// A command line error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// A flag that is not known.
+    UnknownFlag(String),
+    /// A flag that needs a value was last on the line.
+    MissingValue(String),
+    /// A flag value that could not be understood.
+    BadValue {
+        /// The flag.
+        flag: String,
+        /// The offending value.
+        value: String,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    /// Writes a one-line description of the error.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownFlag(flag) => write!(f, "unknown option {flag}"),
+            Self::MissingValue(flag) => write!(f, "option {flag} needs a value"),
+            Self::BadValue { flag, value } => write!(f, "bad value {value:?} for {flag}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Parses a mode name, accepting only `headless` and `window`.
+fn parse_mode(value: &str) -> Result<Mode, ConfigError> {
+    match value {
+        "headless" => Ok(Mode::Headless),
+        "window" => Ok(Mode::Window),
+        other => Err(ConfigError::BadValue {
+            flag: "--mode".into(),
+            value: other.into(),
+        }),
+    }
+}
+
+/// Returns the value following a flag, consuming it.
+fn value_of<I: Iterator<Item = String>>(flag: &str, args: &mut I) -> Result<String, ConfigError> {
+    args.next()
+        .ok_or_else(|| ConfigError::MissingValue(flag.into()))
+}
+
+/// Parses the program arguments (without the program name).
+///
+/// `--http` takes an optional port: the next argument is used as the port
+/// when it is a number, and left alone otherwise.
+///
+/// # Errors
+///
+/// Returns a [`ConfigError`] for unknown flags, missing values and values
+/// that do not parse.
+pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigError> {
+    let mut args = args.into_iter().peekable();
+    let mut transport = Transport::Stdio;
+    let mut mode = Mode::Headless;
+    let mut profile = None;
+    let mut helper = None;
+    let mut cdp = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
+            "--http" => {
+                let port = match args.peek().map(|next| next.parse::<u16>()) {
+                    Some(Ok(port)) => {
+                        args.next();
+                        port
+                    }
+                    _ => DEFAULT_HTTP_PORT,
+                };
+                transport = Transport::Http(port);
+            }
+            "--mode" => mode = parse_mode(&value_of(&arg, &mut args)?)?,
+            "--profile" => profile = Some(PathBuf::from(value_of(&arg, &mut args)?)),
+            "--helper" => helper = Some(PathBuf::from(value_of(&arg, &mut args)?)),
+            "--cdp" => cdp = Some(value_of(&arg, &mut args)?),
+            _ => {
+                if let Some(port) = arg.strip_prefix("--http=") {
+                    let port = port.parse::<u16>().map_err(|_| ConfigError::BadValue {
+                        flag: "--http".into(),
+                        value: port.into(),
+                    })?;
+                    transport = Transport::Http(port);
+                } else {
+                    return Err(ConfigError::UnknownFlag(arg));
+                }
+            }
+        }
+    }
+    let source = match cdp {
+        Some(endpoint) => BrowserSource::Attach(endpoint),
+        None => BrowserSource::Launch(LaunchOptions {
+            mode,
+            profile,
+            helper,
+        }),
+    };
+    Ok(Command::Serve(Config { transport, source }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Splits a command line into owned arguments.
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(String::from).collect()
+    }
+
+    /// No arguments mean stdio, a headless helper and default options.
+    #[test]
+    fn defaults() {
+        let Command::Serve(config) = parse(args("")).unwrap() else {
+            panic!("expected serve");
+        };
+        assert_eq!(config.transport, Transport::Stdio);
+        assert_eq!(
+            config.source,
+            BrowserSource::Launch(LaunchOptions {
+                mode: Mode::Headless,
+                profile: None,
+                helper: None,
+            })
+        );
+    }
+
+    /// `--http` with and without a port.
+    #[test]
+    fn http_port_is_optional() {
+        let port = |line: &str| match parse(args(line)).unwrap() {
+            Command::Serve(config) => config.transport,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(port("--http"), Transport::Http(DEFAULT_HTTP_PORT));
+        assert_eq!(port("--http 9000"), Transport::Http(9000));
+        assert_eq!(port("--http=0"), Transport::Http(0));
+        assert_eq!(
+            port("--http --mode window"),
+            Transport::Http(DEFAULT_HTTP_PORT)
+        );
+    }
+
+    /// `--cdp` wins over the launch options.
+    #[test]
+    fn cdp_attaches() {
+        let Command::Serve(config) =
+            parse(args("--cdp http://127.0.0.1:9222 --mode window")).unwrap()
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(
+            config.source,
+            BrowserSource::Attach("http://127.0.0.1:9222".into())
+        );
+    }
+
+    /// Launch options are collected.
+    #[test]
+    fn launch_options() {
+        let Command::Serve(config) =
+            parse(args("--mode window --profile /p --helper /bin/hermit")).unwrap()
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(
+            config.source,
+            BrowserSource::Launch(LaunchOptions {
+                mode: Mode::Window,
+                profile: Some("/p".into()),
+                helper: Some("/bin/hermit".into()),
+            })
+        );
+    }
+
+    /// Bad input is reported precisely.
+    #[test]
+    fn errors() {
+        assert_eq!(
+            parse(args("--nope")),
+            Err(ConfigError::UnknownFlag("--nope".into()))
+        );
+        assert_eq!(
+            parse(args("--cdp")),
+            Err(ConfigError::MissingValue("--cdp".into()))
+        );
+        assert!(matches!(
+            parse(args("--mode offscreen")),
+            Err(ConfigError::BadValue { .. })
+        ));
+        assert!(matches!(
+            parse(args("--http=99999")),
+            Err(ConfigError::BadValue { .. })
+        ));
+    }
+
+    /// Help and version short-circuit.
+    #[test]
+    fn help_and_version() {
+        assert_eq!(parse(args("-h")), Ok(Command::Help));
+        assert_eq!(parse(args("--version")), Ok(Command::Version));
+    }
+}
