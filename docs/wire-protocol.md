@@ -15,7 +15,8 @@ to `<profile>/hermit-cef.log`. Rust hosts can use `hermit_engine::launcher` and
 
 ```
 hermit [--mode headless|window|offscreen] [--cdp-port N] [--profile DIR]
-       [--url URL] [--width N] [--height N]
+       [--url URL] [--width N] [--height N] [--net-log FILE]
+       [--allow-vendor-services]
 ```
 
 | Flag | Default | Meaning |
@@ -25,8 +26,10 @@ hermit [--mode headless|window|offscreen] [--cdp-port N] [--profile DIR]
 | `--profile` | `~/.cache/hermit/profiles/default` | Profile directory; cookies and logins persist in it. |
 | `--url` | `about:blank` | Initial page. |
 | `--width`, `--height` | `1280`, `800` | Page view size in pixels (window size in window mode). |
+| `--net-log` | off | Write Chromium's network log (JSON, complete after shutdown) to `FILE`; used to measure which hosts the browser contacts. |
+| `--allow-vendor-services` | off | Keep Chromium's vendor background services (component updates, network time, optimization guide, ...). Without it they are disabled; see [privacy.md](privacy.md). Takes no value. |
 
-`--flag=value` is accepted too. `-h`/`--help` prints usage to stdout and exits
+`--flag=value` is accepted too (except for `--allow-vendor-services`, which takes no value). `-h`/`--help` prints usage to stdout and exits
 (before the protocol starts). Exit status: 0 after a clean shutdown, 1 for a
 runtime failure (for example the profile is in use), 2 for a command line
 error.

@@ -120,3 +120,12 @@ If the cache directory is moved after a build, either rebuild or set
   without `DISPLAY` they select Ozone's headless platform.
 * Popups are not opened as windows in headless and offscreen mode: a
   `window.open` / `target=_blank` navigation is loaded in the main frame.
+* Vendor background services are off by default: component updates, network
+  time, optimization guide, Safe Browsing, spellcheck dictionary downloads and
+  similar traffic to Google endpoints. The helper adds Chromium switches and
+  disabled features, sets preferences on the global request context after the
+  context is initialised, and sets `GOOGLE_API_KEY`, `GOOGLE_DEFAULT_CLIENT_ID`
+  and `GOOGLE_DEFAULT_CLIENT_SECRET` to `no` in its own environment. An idle
+  helper on `about:blank` contacts no host. `--allow-vendor-services` restores
+  stock behaviour and `--net-log FILE` records Chromium's network log. See
+  [privacy.md](privacy.md) for every item, what it breaks and how to measure.
