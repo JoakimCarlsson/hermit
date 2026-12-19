@@ -9,6 +9,8 @@
 pub mod cdp;
 pub mod cli;
 pub mod launcher;
+pub mod netlog;
 pub mod paths;
+pub mod privacy;
 pub mod protocol;
 pub mod writer;

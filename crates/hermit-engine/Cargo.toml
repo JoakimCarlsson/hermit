@@ -21,6 +21,14 @@ required-features = ["cef"]
 name = "shot"
 path = "examples/shot.rs"
 
+[[example]]
+name = "netlog_hosts"
+path = "examples/netlog_hosts.rs"
+
+[[example]]
+name = "startup_time"
+path = "examples/startup_time.rs"
+
 [dependencies]
 cef = { workspace = true, optional = true }
 cef-dll-sys = { workspace = true, optional = true }

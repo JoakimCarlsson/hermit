@@ -2,13 +2,17 @@
 
 #![cfg(feature = "cef")]
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use hermit_engine::cdp;
 use hermit_engine::launcher::{Helper, HelperOptions, Mode};
+use hermit_engine::netlog;
 use hermit_engine::protocol::{self, HelperMessage, HostMessage, Navigate, Resize};
 
 /// Path of the helper binary cargo built for these tests.
@@ -76,6 +80,103 @@ fn options(mode: Mode, profile: &ScratchProfile) -> HelperOptions {
 /// Reports whether a process with this id still exists.
 fn process_exists(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// How long the privacy test lets the helper idle; Chromium's vendor
+/// background requests all start within the first few seconds.
+const PRIVACY_IDLE: Duration = Duration::from_secs(12);
+
+/// Vendor hosts that a quiet helper must never contact.
+const VENDOR_HOSTS: &[&str] = &[
+    "google.com",
+    "googleapis.com",
+    "gstatic.com",
+    "gvt1.com",
+    "gvt2.com",
+    "googleusercontent.com",
+];
+
+/// Runs the helper on `about:blank` with the given vendor-service setting and
+/// returns the hosts its net-log shows.
+fn idle_hosts(allow_vendor_services: bool, name: &str) -> netlog::Report {
+    let profile = ScratchProfile::new(name);
+    let log = scratch_root().join(format!("engine-test-{}-{name}.json", std::process::id()));
+    let helper = Helper::spawn(HelperOptions {
+        net_log: Some(log.clone()),
+        allow_vendor_services,
+        ..options(Mode::Headless, &profile)
+    })
+    .unwrap();
+    std::thread::sleep(PRIVACY_IDLE);
+    helper.shutdown().unwrap();
+    let text = std::fs::read_to_string(&log);
+    let _ = std::fs::remove_file(&log);
+    netlog::parse(&text.unwrap()).unwrap()
+}
+
+/// With the defaults, an idle helper on `about:blank` contacts no host at all.
+#[test]
+fn idle_helper_contacts_no_vendor_host() {
+    let report = idle_hosts(false, "quiet");
+    assert!(report.events > 0, "the net-log is empty");
+    assert!(
+        netlog::hosts_matching(&report, VENDOR_HOSTS).is_empty(),
+        "vendor hosts contacted: {:?}",
+        report.hosts.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        report.hosts.is_empty(),
+        "hosts contacted: {:?}",
+        report.hosts.keys().collect::<Vec<_>>()
+    );
+}
+
+/// Answers every connection on `listener` with a tiny HTML page until `stop` is set.
+fn serve_pages(listener: TcpListener, stop: Arc<AtomicBool>) {
+    listener.set_nonblocking(true).unwrap();
+    let body = "<title>x</title>hi";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let mut buffer = [0u8; 2048];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(response.as_bytes());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// The net-log flag records requests: a page on a local server shows up in it.
+#[test]
+fn net_log_records_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = std::thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || serve_pages(listener, stop)
+    });
+    let profile = ScratchProfile::new("netlog");
+    let log = scratch_root().join(format!("engine-test-{}-netlog.json", std::process::id()));
+    let helper = Helper::spawn(HelperOptions {
+        net_log: Some(log.clone()),
+        url: Some(format!("http://127.0.0.1:{port}/")),
+        ..options(Mode::Headless, &profile)
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    helper.shutdown().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    let text = std::fs::read_to_string(&log);
+    let _ = std::fs::remove_file(&log);
+    let report = netlog::parse(&text.unwrap()).unwrap();
+    assert!(report.hosts.contains_key("127.0.0.1"), "{:?}", report.hosts);
 }
 
 /// Headless mode announces CDP, serves `/json/version`, and shuts down cleanly.
@@ -170,5 +271,6 @@ fn stdin_eof_shuts_the_helper_down() {
     assert!(matches!(first, HelperMessage::Ready(_)));
     drop(child.stdin.take());
     while protocol::read_helper(&mut stdout).unwrap().is_some() {}
-    assert!(child.wait().unwrap().success());
+    let status = child.wait().unwrap();
+    assert!(status.success(), "exit status {status:?}");
 }

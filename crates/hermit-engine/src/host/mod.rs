@@ -3,6 +3,7 @@
 mod app;
 mod handlers;
 mod input;
+mod prefs;
 mod process;
 mod state;
 mod ui;
@@ -25,6 +26,7 @@ use cef::{
 use hermit_engine::cdp;
 use hermit_engine::cli::{CliOptions, Mode, Parsed, USAGE};
 use hermit_engine::paths::libcef_dir_from_maps;
+use hermit_engine::privacy;
 use hermit_engine::protocol::{self, HelperMessage, PROTOCOL_VERSION, Ready};
 use hermit_engine::writer::Output;
 
@@ -149,8 +151,20 @@ fn read_commands(mut input: fs::File) {
     state::request_shutdown("stdin-eof");
 }
 
+/// Sets the privacy environment variables before CEF or any thread starts.
+///
+/// Changing the environment is only sound while the process is single
+/// threaded, which is the case at the top of [`run_browser`]; the browser's
+/// child processes inherit the values.
+fn apply_environment(options: &CliOptions) {
+    for (name, value) in privacy::environment(options) {
+        unsafe { std::env::set_var(name, value) };
+    }
+}
+
 /// Runs the browser process to completion.
 fn run_browser(args: &Args, options: CliOptions) -> ExitCode {
+    apply_environment(&options);
     let stdio = match process::take_stdio() {
         Ok(stdio) => stdio,
         Err(error) => {

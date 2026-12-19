@@ -100,6 +100,10 @@ pub struct HelperOptions {
     pub height: u32,
     /// Path of the helper binary; `None` searches for it, see [`find_helper`].
     pub helper_path: Option<PathBuf>,
+    /// File that receives Chromium's network log; `None` for no log.
+    pub net_log: Option<PathBuf>,
+    /// True to leave Chromium's vendor background services enabled.
+    pub allow_vendor_services: bool,
 }
 
 impl Default for HelperOptions {
@@ -113,6 +117,8 @@ impl Default for HelperOptions {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             helper_path: None,
+            net_log: None,
+            allow_vendor_services: false,
         }
     }
 }
@@ -129,6 +135,8 @@ impl HelperOptions {
             url: self.url.clone().unwrap_or(defaults.url),
             width: self.width,
             height: self.height,
+            net_log: self.net_log.clone(),
+            allow_vendor_services: self.allow_vendor_services,
         }
     }
 }
@@ -437,10 +445,14 @@ mod tests {
             width: 3,
             height: 4,
             helper_path: None,
+            net_log: Some(PathBuf::from("/n.json")),
+            allow_vendor_services: true,
         };
         let cli = options.to_cli();
         assert_eq!(cli.mode, Mode::Offscreen);
         assert_eq!(cli.profile, Some(PathBuf::from("/p")));
+        assert_eq!(cli.net_log, Some(PathBuf::from("/n.json")));
+        assert!(cli.allow_vendor_services);
         assert_eq!(cli.url, "https://a/");
         assert_eq!((cli.cdp_port, cli.width, cli.height), (5, 3, 4));
         assert_eq!(HelperOptions::default().to_cli().url, "about:blank");

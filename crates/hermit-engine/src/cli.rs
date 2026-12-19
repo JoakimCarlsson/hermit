@@ -123,6 +123,10 @@ pub struct CliOptions {
     pub width: u32,
     /// View height in pixels.
     pub height: u32,
+    /// File that receives Chromium's network log (`--net-log`), `None` for no log.
+    pub net_log: Option<PathBuf>,
+    /// True to leave Chromium's vendor background services enabled.
+    pub allow_vendor_services: bool,
 }
 
 impl Default for CliOptions {
@@ -135,6 +139,8 @@ impl Default for CliOptions {
             url: DEFAULT_URL.into(),
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
+            net_log: None,
+            allow_vendor_services: false,
         }
     }
 }
@@ -151,6 +157,8 @@ OPTIONS:
   --url URL                         initial page (default about:blank)
   --width N                         view width in pixels (default 1280)
   --height N                        view height in pixels (default 800)
+  --net-log FILE                    write Chromium's network log (JSON) to FILE
+  --allow-vendor-services           keep Chromium's vendor background services (default: off)
   -h, --help                        print this text
 ";
 
@@ -201,6 +209,11 @@ impl CliOptions {
                 "--url" => options.url = take(&mut rest)?,
                 "--width" => options.width = positive(&flag, take(&mut rest)?)?,
                 "--height" => options.height = positive(&flag, take(&mut rest)?)?,
+                "--net-log" => options.net_log = Some(PathBuf::from(take(&mut rest)?)),
+                "--allow-vendor-services" => match inline {
+                    None => options.allow_vendor_services = true,
+                    Some(value) => return Err(CliError::BadValue { flag, value }),
+                },
                 _ => return Err(CliError::UnknownFlag(flag)),
             }
         }
@@ -231,6 +244,13 @@ impl CliOptions {
         if let Some(profile) = &self.profile {
             args.push("--profile".into());
             args.push(profile.to_string_lossy().into_owned());
+        }
+        if let Some(net_log) = &self.net_log {
+            args.push("--net-log".into());
+            args.push(net_log.to_string_lossy().into_owned());
+        }
+        if self.allow_vendor_services {
+            args.push("--allow-vendor-services".into());
         }
         args
     }
@@ -280,7 +300,39 @@ mod tests {
                 url: "https://a.b/".into(),
                 width: 640,
                 height: 480,
+                net_log: None,
+                allow_vendor_services: false,
             })
+        );
+    }
+
+    /// Privacy is the default; the two new flags change it and the log path.
+    #[test]
+    fn privacy_flags_parse() {
+        let Parsed::Run(defaults) = CliOptions::parse(args("")).unwrap() else {
+            panic!("expected a run");
+        };
+        assert!(!defaults.allow_vendor_services);
+        assert_eq!(defaults.net_log, None);
+        let Parsed::Run(options) =
+            CliOptions::parse(args("--allow-vendor-services --net-log=/n/l.json")).unwrap()
+        else {
+            panic!("expected a run");
+        };
+        assert!(options.allow_vendor_services);
+        assert_eq!(options.net_log, Some(PathBuf::from("/n/l.json")));
+    }
+
+    /// `--allow-vendor-services` takes no value and `--net-log` needs one.
+    #[test]
+    fn privacy_flag_errors() {
+        assert!(matches!(
+            CliOptions::parse(args("--allow-vendor-services=yes")),
+            Err(CliError::BadValue { .. })
+        ));
+        assert_eq!(
+            CliOptions::parse(args("--net-log")),
+            Err(CliError::MissingValue("--net-log".into()))
         );
     }
 
@@ -329,6 +381,8 @@ mod tests {
             url: "https://example.com/".into(),
             width: 10,
             height: 20,
+            net_log: Some(PathBuf::from("/n/log.json")),
+            allow_vendor_services: true,
         };
         let parsed = CliOptions::parse(options.to_args()).unwrap();
         assert_eq!(parsed, Parsed::Run(options));

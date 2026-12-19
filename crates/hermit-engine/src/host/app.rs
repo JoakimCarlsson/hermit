@@ -11,10 +11,11 @@ use cef::{
     ImplBrowserProcessHandler, ImplCommandLine, WindowInfo, WrapApp, WrapBrowserProcessHandler,
     browser_host_create_browser, wrap_app, wrap_browser_process_handler,
 };
-use hermit_engine::cli::Mode;
+use hermit_engine::cli::{CliOptions, Mode};
+use hermit_engine::privacy::{self, Switch};
 
 use super::state;
-use super::{handlers, views};
+use super::{handlers, prefs, views};
 
 /// Frame rate of windowless browsers in headless mode.
 const HEADLESS_FPS: i32 = 30;
@@ -23,19 +24,8 @@ const HEADLESS_FPS: i32 = 30;
 const OFFSCREEN_FPS: i32 = 60;
 
 /// Returns the Chromium switches (name, optional value) for the browser process.
-pub fn browser_switches(mode: Mode) -> Vec<(&'static str, Option<&'static str>)> {
-    let mut switches = vec![
-        ("password-store", Some("basic")),
-        ("use-mock-keychain", None),
-        ("disable-features", Some("MediaRouter,Translate")),
-        ("no-first-run", None),
-    ];
-    if std::env::var_os("DISPLAY").is_some() {
-        switches.push(("ozone-platform", Some("x11")));
-    } else if mode != Mode::Window {
-        switches.push(("ozone-platform", Some("headless")));
-    }
-    switches
+pub fn browser_switches(options: &CliOptions) -> Vec<Switch> {
+    privacy::browser_switches(options, std::env::var_os("DISPLAY").is_some())
 }
 
 /// Creates the windowless browser used by headless and offscreen modes.
@@ -74,6 +64,9 @@ wrap_browser_process_handler! {
         /// Creates the browser once the CEF context is ready.
         fn on_context_initialized(&self) {
             let options = &state::shared().options;
+            if !options.allow_vendor_services {
+                prefs::apply_and_report();
+            }
             match options.mode {
                 Mode::Window => views::open_window(&options.url, options.width, options.height),
                 Mode::Headless | Mode::Offscreen => open_windowless(),
@@ -99,11 +92,11 @@ wrap_app! {
             if !is_browser {
                 return;
             }
-            for (name, value) in browser_switches(state::shared().options.mode) {
+            for (name, value) in browser_switches(&state::shared().options) {
                 match value {
                     Some(value) => command_line.append_switch_with_value(
                         Some(&CefString::from(name)),
-                        Some(&CefString::from(value)),
+                        Some(&CefString::from(value.as_str())),
                     ),
                     None => command_line.append_switch(Some(&CefString::from(name))),
                 }
