@@ -393,3 +393,27 @@ fn full_view_diffs_report_live_text() {
     let dragged = s.ok("drag", json!({"from": src, "to": dst}));
     assert!(dragged.text.contains("Dropped: yes"), "{}", dragged.text);
 }
+
+/// A response made while a navigation is still loading says so instead of
+/// presenting the old page as final; `snapshot` waits for the load first.
+#[test]
+fn loading_pages_are_flagged() {
+    let mut s = Sweep::start("sweep-slow");
+    s.open("goslow.html");
+    let link = s.find("link \"Go slow\"");
+    let clicked = s.ok("click", json!({"ref": link}));
+    assert!(
+        clicked.text.contains("page still loading"),
+        "{}",
+        clicked.text
+    );
+    let snap = s.ok("snapshot", json!({}));
+    assert!(snap.text.contains("button \"Ready\""), "{}", snap.text);
+    assert!(!snap.text.contains("page still loading"), "{}", snap.text);
+    let settled = s.ok("click", json!({"x": 1, "y": 1}));
+    assert!(
+        !settled.text.contains("page still loading"),
+        "{}",
+        settled.text
+    );
+}

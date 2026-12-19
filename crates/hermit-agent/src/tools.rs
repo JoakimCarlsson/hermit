@@ -23,8 +23,10 @@ use crate::diff::DiffMode;
 use crate::downloads;
 use crate::error::{Error, Result};
 use crate::output::{INLINE_LIMIT, OutputStore, READ_INLINE, SNAPSHOT_INLINE};
+use crate::page::LOADING_NOTE;
 use crate::page::Page;
 use crate::sandbox::{self, RunOptions};
+use crate::settle::SettleKind;
 use crate::snapshot::SnapshotOptions;
 
 /// Longest script budget a caller may request, in milliseconds.
@@ -441,6 +443,9 @@ impl ToolSet {
             "snapshot" => {
                 let a: SnapshotArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
+                if page.is_loading() {
+                    page.settle(SettleKind::Navigation).await;
+                }
                 let text = page
                     .snapshot(SnapshotOptions {
                         interactive: a.interactive,
@@ -448,10 +453,15 @@ impl ToolSet {
                     })
                     .await?
                     .text();
-                if text.is_empty() {
+                let body = if text.is_empty() {
                     "(empty page)".to_string()
                 } else {
                     self.store.cap(&text, SNAPSHOT_INLINE)
+                };
+                if page.is_loading() {
+                    format!("{body}\n{LOADING_NOTE}")
+                } else {
+                    body
                 }
             }
             "navigate" => {

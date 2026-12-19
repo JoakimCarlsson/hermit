@@ -22,6 +22,9 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// How long a reply from the server may take.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Delay before the fixture server answers a request for a file whose name starts with `slow-`.
+const SLOW_DELAY: Duration = Duration::from_millis(2500);
+
 /// Directory holding the fixtures.
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -66,6 +69,9 @@ fn serve(mut stream: TcpStream) {
     let target = request_line.split_whitespace().nth(1).unwrap_or("/");
     let path = target.split(['?', '#']).next().unwrap_or("/");
     let name = path.trim_start_matches('/');
+    if name.starts_with("slow-") {
+        std::thread::sleep(SLOW_DELAY);
+    }
     let response = match std::fs::read(fixture_dir().join(name)) {
         Ok(body) if !name.contains("..") && !name.is_empty() => {
             let mut out = format!(

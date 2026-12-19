@@ -72,6 +72,9 @@ impl Dialog {
     }
 }
 
+/// Line appended to a response made while the main frame was still loading.
+pub const LOADING_NOTE: &str = "note: page still loading; snapshot again or use wait_for";
+
 /// The result of an action: what happened and how the page changed.
 #[derive(Clone, Debug)]
 pub struct Outcome {
@@ -91,6 +94,8 @@ pub struct Outcome {
     pub settle_ms: u64,
     /// Whether settling hit its cap while the page was still mutating.
     pub settle_capped: bool,
+    /// Whether the main frame was still loading when the response was made.
+    pub loading: bool,
 }
 
 impl Outcome {
@@ -115,6 +120,9 @@ impl Outcome {
             parts.push(format!("url: {}", self.url));
         }
         parts.extend(self.dialogs.iter().map(Dialog::line));
+        if self.loading {
+            parts.push(LOADING_NOTE.to_string());
+        }
         parts.extend(self.downloads.iter().map(|p| format!("download: {p}")));
         if matches!(self.diff, Diff::Summary { .. }) {
             parts.insert(1, diff);
@@ -425,6 +433,11 @@ impl Page {
         Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
     }
 
+    /// Whether the main frame is loading a document right now.
+    pub fn is_loading(&self) -> bool {
+        self.inner.loading.load(Ordering::SeqCst)
+    }
+
     /// The current URL of the main frame.
     ///
     /// # Errors
@@ -692,6 +705,7 @@ impl Page {
                 diff: Diff::Unchanged,
                 settle_ms: 0,
                 settle_capped: false,
+                loading: false,
             });
         }
         lock(&self.inner.pending).take();
@@ -715,6 +729,7 @@ impl Page {
                 diff: Diff::Skipped,
                 settle_ms: settled.waited_ms,
                 settle_capped: settled.capped,
+                loading: self.is_loading(),
             });
         }
         let opts = match &mark.last {
@@ -742,6 +757,7 @@ impl Page {
             diff,
             settle_ms: settled.waited_ms,
             settle_capped: settled.capped,
+            loading: self.is_loading(),
         })
     }
 
