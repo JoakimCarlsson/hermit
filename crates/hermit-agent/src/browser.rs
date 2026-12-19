@@ -34,6 +34,8 @@ struct BrowserState {
     pages: HashMap<String, Page>,
     /// Target id of the active tab.
     active: Option<String>,
+    /// Ids of the tabs this connection created, oldest first.
+    created: Vec<String>,
 }
 
 /// Starts a task feeding the browser's download events into `downloads`.
@@ -150,10 +152,42 @@ impl Browser {
             .cdp
             .send(None, "Target.createTarget", json!({"url": "about:blank"}))
             .await?;
-        r["targetId"]
+        let id = r["targetId"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| Error::Page("createTarget returned no target".into()))
+            .ok_or_else(|| Error::Page("createTarget returned no target".into()))?;
+        lock(&self.state).created.push(id.clone());
+        Ok(id)
+    }
+
+    /// Ids of the tabs this connection created that were not closed since.
+    pub fn created_tabs(&self) -> Vec<String> {
+        lock(&self.state).created.clone()
+    }
+
+    /// Closes every tab this connection created and returns how many were
+    /// closed. Tabs that were open before the connection, or that a page
+    /// opened by itself, are left alone. Tabs already gone are skipped.
+    pub async fn close_created(&self) -> usize {
+        let ids = std::mem::take(&mut lock(&self.state).created);
+        let Ok(targets) = self.page_targets().await else {
+            return 0;
+        };
+        let live: Vec<String> = targets
+            .iter()
+            .filter_map(|t| t["targetId"].as_str().map(str::to_string))
+            .collect();
+        let mut closed = 0;
+        for id in ids.iter().filter(|id| live.contains(id)) {
+            let sent = self
+                .cdp
+                .send(None, "Target.closeTarget", json!({"targetId": id}))
+                .await;
+            if sent.is_ok() {
+                closed += 1;
+            }
+        }
+        closed
     }
 
     /// Resolves a tab id (exact or unique prefix) among the live targets.
@@ -332,6 +366,7 @@ impl Browser {
         {
             let mut state = lock(&self.state);
             state.pages.remove(&target);
+            state.created.retain(|id| *id != target);
             if state.active.as_deref() == Some(target.as_str()) {
                 state.active = None;
             }
