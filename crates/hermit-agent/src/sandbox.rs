@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::actions::{ScrollOptions, WaitOptions};
 use crate::browser::Browser;
 use crate::cdp::lock;
+use crate::content::{GrepOver, ReadFormat};
 use crate::diff::DiffMode;
 use crate::error::{Error, Result};
 use crate::output::OutputStore;
@@ -48,7 +49,7 @@ const PRELUDE: &str = r#"
   const handle = (tab) => {
     const h = {
       navigate: (url) => invoke('navigate', { tab, url }),
-      click: (ref) => invoke('click', { tab, ref }),
+      click: (ref) => invoke('click', (ref !== null && typeof ref === 'object') ? Object.assign({ tab }, ref) : { tab, ref }),
       hover: (ref) => invoke('hover', { tab, ref }),
       type: (ref, text) => invoke('type', { tab, ref, text }),
       fill: (ref, text) => invoke('fill', { tab, ref, text }),
@@ -61,6 +62,13 @@ const PRELUDE: &str = r#"
       url: () => invoke('url', { tab }),
       text: () => invoke('text', { tab }),
       evaluate: (js) => invoke('evaluate', { tab, js }),
+      check: (ref, checked) => invoke('check', { tab, ref, checked: checked === undefined ? true : checked }),
+      drag: (from, to) => invoke('drag', { tab, from, to }),
+      upload: (ref, paths) => invoke('upload', { tab, ref, paths: Array.isArray(paths) ? paths : [paths] }),
+      pdf: (path) => invoke('pdf', { tab, path }),
+      grep: (pattern, o) => invoke('grep', Object.assign({ tab, pattern }, typeof o === 'string' ? { over: o } : (o || {}))),
+      read: (o) => invoke('read', Object.assign({ tab }, typeof o === 'string' ? { format: o } : (o || {}))),
+      downloads: () => invoke('downloads', { tab }),
     };
     h.wait_for = h.waitFor;
     return h;
@@ -199,7 +207,16 @@ async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> 
             let page = &page;
             match name {
                 "navigate" => Ok(summary(&quick.navigate(arg_str(args, "url")?).await?)),
-                "click" => Ok(summary(&quick.click(arg_str(args, "ref")?).await?)),
+                "click" => {
+                    let coords = (
+                        args.get("x").and_then(Value::as_f64),
+                        args.get("y").and_then(Value::as_f64),
+                    );
+                    match coords {
+                        (Some(x), Some(y)) => Ok(summary(&quick.click_at(x, y).await?)),
+                        _ => Ok(summary(&quick.click(arg_str(args, "ref")?).await?)),
+                    }
+                }
                 "hover" => Ok(summary(&quick.hover(arg_str(args, "ref")?).await?)),
                 "type" => Ok(summary(
                     &quick
@@ -295,6 +312,66 @@ async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> 
                     page.flush_settle().await;
                     page.eval(arg_str(args, "js")?).await
                 }
+                "check" => Ok(summary(
+                    &quick
+                        .check(
+                            arg_str(args, "ref")?,
+                            args.get("checked").and_then(Value::as_bool).unwrap_or(true),
+                        )
+                        .await?,
+                )),
+                "drag" => Ok(summary(
+                    &quick
+                        .drag(arg_str(args, "from")?, arg_str(args, "to")?)
+                        .await?,
+                )),
+                "upload" => {
+                    let paths: Vec<String> = args
+                        .get("paths")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(summary(&quick.upload(arg_str(args, "ref")?, &paths).await?))
+                }
+                "pdf" => {
+                    page.flush_settle().await;
+                    let path = opt_str(args, "path").map(std::path::Path::new);
+                    Ok(json!(page.pdf(path).await?.display().to_string()))
+                }
+                "grep" => {
+                    page.flush_settle().await;
+                    let over = GrepOver::parse(opt_str(args, "over").unwrap_or("snapshot"))?;
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    let found = page.grep(arg_str(args, "pattern")?, over, limit).await?;
+                    Ok(json!(found.lines))
+                }
+                "read" => {
+                    page.flush_settle().await;
+                    let format = ReadFormat::parse(opt_str(args, "format").unwrap_or("text"))?;
+                    let max = args
+                        .get("max_chars")
+                        .or_else(|| args.get("maxChars"))
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    Ok(json!(
+                        page.read_content(format, opt_str(args, "selector"), max)
+                            .await?
+                    ))
+                }
+                "downloads" => Ok(json!(
+                    page.downloads()
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                )),
                 other => Err(Error::InvalidArgument(format!("unknown call {other}"))),
             }
         }

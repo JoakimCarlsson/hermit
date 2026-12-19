@@ -17,9 +17,11 @@ use serde_json::{Value, json};
 
 use crate::actions::{ScrollOptions, WaitOptions};
 use crate::browser::Browser;
+use crate::content::{GrepOver, ReadFormat};
 use crate::diff::DiffMode;
+use crate::downloads;
 use crate::error::{Error, Result};
-use crate::output::{INLINE_LIMIT, OutputStore, SNAPSHOT_INLINE};
+use crate::output::{INLINE_LIMIT, OutputStore, READ_INLINE, SNAPSHOT_INLINE};
 use crate::page::Page;
 use crate::sandbox::{self, RunOptions};
 use crate::snapshot::SnapshotOptions;
@@ -30,7 +32,7 @@ const MAX_RUN_MS: u64 = 600_000;
 /// Tools whose responses carry a page change and so accept `diff`.
 const DIFF_TOOLS: &[&str] = &[
     "navigate", "click", "hover", "type", "fill", "select", "press", "scroll", "wait_for",
-    "tab_open", "run",
+    "tab_open", "run", "check", "drag", "upload",
 ];
 
 /// Definition of one tool for a tool-listing transport.
@@ -61,6 +63,9 @@ pub struct ToolOptions {
     /// Directory also receiving stored outputs (for example
     /// `~/.cache/hermit/outputs`); memory only when `None`.
     pub output_dir: Option<PathBuf>,
+    /// Directory downloads and PDFs are saved in; `~/.cache/hermit/downloads`
+    /// when `None`. Applied by [`ToolSet::connect_with`].
+    pub download_dir: Option<PathBuf>,
 }
 
 /// The agent's tools bound to one browser.
@@ -242,6 +247,104 @@ struct WaitArgs {
     common: Common,
 }
 
+/// Arguments of `click`.
+#[derive(Deserialize)]
+struct ClickArgs {
+    /// Element ref.
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    /// Viewport x, with `y`, instead of a ref.
+    x: Option<f64>,
+    /// Viewport y.
+    y: Option<f64>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
+}
+
+/// Arguments of `check`.
+#[derive(Deserialize)]
+struct CheckArgs {
+    /// Element ref.
+    #[serde(rename = "ref")]
+    reference: String,
+    /// Wanted state (default true).
+    #[serde(default = "default_true")]
+    checked: bool,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
+}
+
+/// Arguments of `drag`.
+#[derive(Deserialize)]
+struct DragArgs {
+    /// Source element ref.
+    from: String,
+    /// Target element ref.
+    to: String,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
+}
+
+/// Arguments of `upload`.
+#[derive(Deserialize)]
+struct UploadArgs {
+    /// File input ref.
+    #[serde(rename = "ref")]
+    reference: String,
+    /// Files to put into the input.
+    paths: Vec<String>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
+}
+
+/// Arguments of `pdf`.
+#[derive(Deserialize)]
+struct PdfArgs {
+    /// Output path, a file in the download directory when absent.
+    path: Option<String>,
+    /// Tab id.
+    tab: Option<String>,
+}
+
+/// Arguments of `grep`.
+#[derive(Deserialize)]
+struct GrepArgs {
+    /// Regular expression.
+    pattern: String,
+    /// `snapshot` (default) or `text`.
+    over: Option<String>,
+    /// Most matches returned.
+    limit: Option<usize>,
+    /// Tab id.
+    tab: Option<String>,
+}
+
+/// Arguments of `read`.
+#[derive(Deserialize)]
+struct ReadContentArgs {
+    /// `text` (default), `markdown` or `links`.
+    format: Option<String>,
+    /// CSS selector of the part to read.
+    selector: Option<String>,
+    /// Cut the content after this many characters.
+    max_chars: Option<usize>,
+    /// Tab id.
+    tab: Option<String>,
+}
+
+/// Arguments of `evaluate`.
+#[derive(Deserialize)]
+struct EvaluateArgs {
+    /// JavaScript expression.
+    js: String,
+    /// Tab id.
+    tab: Option<String>,
+}
+
 /// Arguments of `tab_open`.
 #[derive(Deserialize)]
 struct TabOpenArgs {
@@ -316,10 +419,13 @@ impl ToolSet {
     /// # Errors
     /// Fails when the browser cannot be reached.
     pub async fn connect_with(endpoint: &str, options: ToolOptions) -> Result<ToolSet> {
-        Ok(Self::from_browser(
-            Browser::connect(endpoint).await?,
-            options,
-        ))
+        let browser = Browser::connect(endpoint).await?;
+        let dir = options
+            .download_dir
+            .clone()
+            .unwrap_or_else(downloads::default_dir);
+        let _ = browser.set_download_dir(&dir).await;
+        Ok(Self::from_browser(browser, options))
     }
 
     /// Wraps an already connected browser.
@@ -367,8 +473,16 @@ impl ToolSet {
             ),
             def(
                 "click",
-                "Click an element; returns the page diff.",
-                schema(&[r, tab], &["ref"]),
+                "Click an element (ref) or a point (x, y); returns the page diff.",
+                schema(
+                    &[
+                        r,
+                        ("x", "number", "viewport x, with y"),
+                        ("y", "number", "viewport y"),
+                        tab,
+                    ],
+                    &[],
+                ),
             ),
             def(
                 "type",
@@ -451,6 +565,67 @@ impl ToolSet {
                 schema(&[("full_page", "boolean", "whole page"), tab], &[]),
             ),
             def(
+                "grep",
+                "Regex (case-insensitive) over snapshot lines (full tree, refs kept) or page text; max 100 matches.",
+                schema(
+                    &[
+                        ("pattern", "string", "regex"),
+                        ("over", "string", "snapshot (default)|text"),
+                        ("limit", "integer", "max matches, default 100"),
+                        tab,
+                    ],
+                    &["pattern"],
+                ),
+            ),
+            def(
+                "read",
+                "Page content as text, markdown or links; large results are stored.",
+                schema(
+                    &[
+                        ("format", "string", "text (default)|markdown|links"),
+                        ("selector", "string", "CSS selector, default whole page"),
+                        ("max_chars", "integer", "cut the content here"),
+                        tab,
+                    ],
+                    &[],
+                ),
+            ),
+            def(
+                "evaluate",
+                "Run JavaScript in the page; returns its JSON result.",
+                schema(&[("js", "string", "expression"), tab], &["js"]),
+            ),
+            def(
+                "check",
+                "Set a checkbox, radio or switch to checked or unchecked.",
+                schema(&[r, ("checked", "boolean", "default true"), tab], &["ref"]),
+            ),
+            def(
+                "drag",
+                "Drag one element onto another.",
+                schema(
+                    &[
+                        ("from", "string", "source ref"),
+                        ("to", "string", "target ref"),
+                        tab,
+                    ],
+                    &["from", "to"],
+                ),
+            ),
+            def(
+                "upload",
+                "Put files into a file input.",
+                schema(
+                    &[r, ("paths", "string[]", "file paths"), tab],
+                    &["ref", "paths"],
+                ),
+            ),
+            def(
+                "pdf",
+                "Save the page as a PDF; returns the path.",
+                schema(&[("path", "string", "default: download dir"), tab], &[]),
+            ),
+            def(
                 "run",
                 "Run an async JS script: page.{navigate,click,fill,type,select,press,scroll,hover,waitFor,snapshot,find,url,text,evaluate}, browser.{tabs,open,close,select}, log(). Return JSON.",
                 schema(
@@ -514,9 +689,18 @@ impl ToolSet {
                 page.navigate(&a.url).await?.render_capped(&self.store)
             }
             "click" => {
-                let a: RefArgs = parse(args)?;
+                let a: ClickArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.click(&a.reference).await?.render_capped(&self.store)
+                let outcome = match (a.reference, a.x, a.y) {
+                    (Some(r), _, _) => page.click(&r).await?,
+                    (None, Some(x), Some(y)) => page.click_at(x, y).await?,
+                    _ => {
+                        return Err(Error::InvalidArgument(
+                            "click needs ref, or both x and y".into(),
+                        ));
+                    }
+                };
+                outcome.render_capped(&self.store)
             }
             "hover" => {
                 let a: RefArgs = parse(args)?;
@@ -606,6 +790,59 @@ impl ToolSet {
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
+            }
+            "grep" => {
+                let a: GrepArgs = parse(args)?;
+                let page = self.browser.page(a.tab.as_deref()).await?;
+                let over = GrepOver::parse(a.over.as_deref().unwrap_or("snapshot"))?;
+                let found = page.grep(&a.pattern, over, a.limit).await?;
+                self.store.cap(&found.render(), READ_INLINE)
+            }
+            "read" => {
+                let a: ReadContentArgs = parse(args)?;
+                let page = self.browser.page(a.tab.as_deref()).await?;
+                let format = ReadFormat::parse(a.format.as_deref().unwrap_or("text"))?;
+                let text = page
+                    .read_content(format, a.selector.as_deref(), a.max_chars)
+                    .await?;
+                if text.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    self.store.cap(&text, READ_INLINE)
+                }
+            }
+            "evaluate" => {
+                let a: EvaluateArgs = parse(args)?;
+                let page = self.browser.page(a.tab.as_deref()).await?;
+                let value = page.eval(&a.js).await?;
+                self.store.cap(&value.to_string(), READ_INLINE)
+            }
+            "check" => {
+                let a: CheckArgs = parse(args)?;
+                let page = self.page_for(&a.common).await?;
+                page.check(&a.reference, a.checked)
+                    .await?
+                    .render_capped(&self.store)
+            }
+            "drag" => {
+                let a: DragArgs = parse(args)?;
+                let page = self.page_for(&a.common).await?;
+                page.drag(&a.from, &a.to).await?.render_capped(&self.store)
+            }
+            "upload" => {
+                let a: UploadArgs = parse(args)?;
+                let page = self.page_for(&a.common).await?;
+                page.upload(&a.reference, &a.paths)
+                    .await?
+                    .render_capped(&self.store)
+            }
+            "pdf" => {
+                let a: PdfArgs = parse(args)?;
+                let page = self.browser.page(a.tab.as_deref()).await?;
+                let path = page
+                    .pdf(a.path.as_deref().map(std::path::Path::new))
+                    .await?;
+                format!("ok: saved PDF to {}", path.display())
             }
             "screenshot" => {
                 let a: ScreenshotArgs = parse(args)?;

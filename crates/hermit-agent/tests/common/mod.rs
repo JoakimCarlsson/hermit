@@ -47,7 +47,7 @@ fn fixture_dir() -> PathBuf {
 }
 
 /// Scratch directory for profiles (never `/tmp`).
-fn scratch_dir() -> PathBuf {
+pub fn scratch_dir() -> PathBuf {
     let home = std::env::var("HOME").expect("HOME is set");
     PathBuf::from(home).join(".cache/scratch/hermit")
 }

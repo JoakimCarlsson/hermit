@@ -103,12 +103,11 @@ impl Page {
 
     /// Scrolls an element into view and returns its centre in viewport
     /// coordinates, from the box model.
-    async fn center_of(&self, object_id: &str) -> Result<(f64, f64)> {
-        self.call("DOM.scrollIntoViewIfNeeded", json!({"objectId": object_id}))
-            .await?;
-        let model = self
-            .call("DOM.getBoxModel", json!({"objectId": object_id}))
-            .await?;
+    pub(crate) async fn center_of(&self, object_id: &str) -> Result<(f64, f64)> {
+        let (_, model) = tokio::try_join!(
+            self.call("DOM.scrollIntoViewIfNeeded", json!({"objectId": object_id})),
+            self.call("DOM.getBoxModel", json!({"objectId": object_id})),
+        )?;
         let quad: Vec<f64> = model["model"]["content"]
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_f64).collect())
@@ -129,7 +128,7 @@ impl Page {
     }
 
     /// Dispatches one mouse event.
-    async fn mouse(&self, kind: &str, x: f64, y: f64, pressed: bool) -> Result<()> {
+    pub(crate) async fn mouse(&self, kind: &str, x: f64, y: f64, pressed: bool) -> Result<()> {
         self.call(
             "Input.dispatchMouseEvent",
             json!({
@@ -155,9 +154,11 @@ impl Page {
         let mark = self.mark();
         let (n, object) = self.resolve(reference).await?;
         let (x, y) = self.center_of(&object).await?;
-        self.mouse("mouseMoved", x, y, false).await?;
-        self.mouse("mousePressed", x, y, true).await?;
-        self.mouse("mouseReleased", x, y, false).await?;
+        tokio::try_join!(
+            self.mouse("mouseMoved", x, y, false),
+            self.mouse("mousePressed", x, y, true),
+            self.mouse("mouseReleased", x, y, false),
+        )?;
         self.finish(
             &mark,
             format!("clicked {}", format_ref(n)),
@@ -225,7 +226,7 @@ impl Page {
     }
 
     /// Focuses the element of `reference` and returns its ref number.
-    async fn focus_ref(&self, reference: &str) -> Result<u32> {
+    pub(crate) async fn focus_ref(&self, reference: &str) -> Result<u32> {
         let (n, object) = self.resolve(reference).await?;
         self.call_on(&object, FOCUS_JS, vec![]).await?;
         Ok(n)

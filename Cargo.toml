@@ -20,6 +20,7 @@ cef = { version = "=158.1.1", default-features = false }
 cef-dll-sys = "=158.1.1"
 libc = "0.2"
 png = "0.18"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tungstenite = "0.30"

@@ -50,6 +50,7 @@ async fn pages(urls: &[String]) {
     std::fs::create_dir_all(&dump).expect("create dump dir");
     let options = ToolOptions {
         output_dir: Some(dump.clone()),
+        ..ToolOptions::default()
     };
     let tools = ToolSet::from_browser(env.browser.clone(), options);
     for (i, url) in urls.iter().enumerate() {

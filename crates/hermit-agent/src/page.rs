@@ -11,6 +11,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::cdp::{Cdp, Event, lock};
 use crate::diff::{self, Diff, DiffMode};
+use crate::downloads::Downloads;
 use crate::error::{Error, Result};
 use crate::output::OutputStore;
 use crate::refs::{RefEntry, RefTable, format_ref, parse_ref};
@@ -82,6 +83,8 @@ pub struct Outcome {
     pub url_changed: bool,
     /// Dialogs opened since the previous action finished.
     pub dialogs: Vec<Dialog>,
+    /// Paths of downloads that completed since the previous response.
+    pub downloads: Vec<String>,
     /// Change of the page.
     pub diff: Diff,
     /// Milliseconds spent waiting for the page to settle.
@@ -112,6 +115,7 @@ impl Outcome {
             parts.push(format!("url: {}", self.url));
         }
         parts.extend(self.dialogs.iter().map(Dialog::line));
+        parts.extend(self.downloads.iter().map(|p| format!("download: {p}")));
         if matches!(self.diff, Diff::Summary { .. }) {
             parts.insert(1, diff);
             return parts.join("; ");
@@ -183,6 +187,8 @@ pub(crate) struct PageInner {
     pub loading: AtomicBool,
     /// Settle wait owed by quick actions: its kind and when the action ended.
     pub pending: Mutex<Option<(SettleKind, Instant)>>,
+    /// Download bookkeeping shared with the browser.
+    pub downloads: Arc<Downloads>,
 }
 
 /// Handle to one tab. Cheap to clone.
@@ -285,7 +291,11 @@ impl Page {
     ///
     /// # Errors
     /// Fails when the target cannot be attached or the domains enabled.
-    pub(crate) async fn attach(cdp: &Cdp, target_id: &str) -> Result<Page> {
+    pub(crate) async fn attach(
+        cdp: &Cdp,
+        target_id: &str,
+        downloads: Arc<Downloads>,
+    ) -> Result<Page> {
         let attached = cdp
             .send(
                 None,
@@ -304,6 +314,7 @@ impl Page {
             state: Mutex::new(PageState::default()),
             loading: AtomicBool::new(false),
             pending: Mutex::new(None),
+            downloads,
         });
         let mut rx = cdp.subscribe();
         let weak = Arc::downgrade(&inner);
@@ -329,19 +340,19 @@ impl Page {
             quick: false,
             diff: DiffMode::Full,
         };
-        page.call("Page.enable", json!({})).await?;
-        page.call("DOM.enable", json!({})).await?;
-        page.call("Accessibility.enable", json!({})).await?;
-        page.call(
-            "Emulation.setFocusEmulationEnabled",
-            json!({"enabled": true}),
-        )
-        .await?;
-        page.call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source": INSTALL_JS}),
-        )
-        .await?;
+        tokio::try_join!(
+            page.call("Page.enable", json!({})),
+            page.call("DOM.enable", json!({})),
+            page.call("Accessibility.enable", json!({})),
+            page.call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+            ),
+            page.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source": INSTALL_JS}),
+            ),
+        )?;
         page.eval(INSTALL_JS).await?;
         Ok(page)
     }
@@ -491,6 +502,24 @@ impl Page {
         Ok(rendered)
     }
 
+    /// Renders a snapshot like [`Page::snapshot`] (refs are minted and stay
+    /// valid) without making it the baseline of the next diff or changing
+    /// the page's view.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub(crate) async fn peek(&self, opts: SnapshotOptions) -> Result<Rendered> {
+        let tree = self.fetch_tree().await?;
+        let mut state = lock(&self.inner.state);
+        state.refs.sync_main_loader(&tree.main_loader);
+        Ok(render(&tree, &mut state.refs, opts, &tree.page_url))
+    }
+
+    /// Paths of every download completed so far.
+    pub fn downloads(&self) -> Vec<std::path::PathBuf> {
+        self.inner.downloads.all()
+    }
+
     /// Finds an element by role and name and returns its ref (`eN`).
     ///
     /// Without `exact` the name matches case-insensitively as a substring.
@@ -635,6 +664,7 @@ impl Page {
                 url: String::new(),
                 url_changed: false,
                 dialogs: Vec::new(),
+                downloads: Vec::new(),
                 diff: Diff::Unchanged,
                 settle_ms: 0,
                 settle_capped: false,
@@ -648,6 +678,8 @@ impl Page {
                 capped: false,
             },
         };
+        self.inner.downloads.wait_idle().await;
+        let downloads = self.take_downloads();
         if self.diff == DiffMode::None {
             let dialogs = std::mem::take(&mut lock(&self.inner.state).dialogs);
             return Ok(Outcome {
@@ -655,6 +687,7 @@ impl Page {
                 url: String::new(),
                 url_changed: false,
                 dialogs,
+                downloads,
                 diff: Diff::Skipped,
                 settle_ms: settled.waited_ms,
                 settle_capped: settled.capped,
@@ -681,10 +714,21 @@ impl Page {
             url: new.url,
             url_changed,
             dialogs,
+            downloads,
             diff,
             settle_ms: settled.waited_ms,
             settle_capped: settled.capped,
         })
+    }
+
+    /// Completed downloads not yet reported, as path strings.
+    fn take_downloads(&self) -> Vec<String> {
+        self.inner
+            .downloads
+            .take_new()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect()
     }
 
     /// A handle to the same tab whose responses carry `mode` of the page

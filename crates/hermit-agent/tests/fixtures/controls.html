@@ -1,0 +1,40 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Controls</title>
+<style>
+#dst, #src, #zone, #handle { width: 120px; height: 40px; margin: 8px; border: 1px solid #444; }
+#pt { position: absolute; left: 300px; top: 200px; width: 100px; height: 40px; }
+</style></head>
+<body>
+<h1>Controls</h1>
+<label><input type="checkbox" id="agree"> Agree to terms</label>
+<label><input type="radio" name="size" id="small"> Small</label>
+<label><input type="radio" name="size" id="large" checked> Large</label>
+<div role="switch" aria-checked="false" tabindex="0" id="sw">Dark mode</div>
+<input type="file" id="file" aria-label="Attachment" multiple>
+<p id="fileinfo">no file</p>
+<div id="src" draggable="true">Drag me</div>
+<div id="dst">Drop here</div>
+<div id="handle">Handle</div>
+<div id="zone">Zone</div>
+<p id="dragout">idle</p>
+<button id="pt">Point</button>
+<p id="ptout">not clicked</p>
+<script>
+const out = (id, text) => { document.getElementById(id).textContent = text; };
+document.getElementById('sw').addEventListener('click', (e) => {
+  const sw = e.currentTarget;
+  sw.setAttribute('aria-checked', sw.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+});
+document.getElementById('file').addEventListener('change', (e) => {
+  out('fileinfo', Array.from(e.target.files).map((f) => f.name + ':' + f.size).join(','));
+});
+const dst = document.getElementById('dst');
+document.getElementById('src').addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', 'payload'); });
+dst.addEventListener('dragover', (e) => e.preventDefault());
+dst.addEventListener('drop', (e) => { e.preventDefault(); out('dragout', 'html5 dropped ' + e.dataTransfer.getData('text/plain')); });
+let down = false;
+document.getElementById('handle').addEventListener('mousedown', () => { down = true; });
+document.getElementById('zone').addEventListener('mouseup', () => { if (down) out('dragout', 'mouse dropped'); down = false; });
+document.getElementById('pt').addEventListener('click', (e) => out('ptout', 'clicked at ' + Math.round(e.clientX) + ',' + Math.round(e.clientY)));
+</script>
+</body></html>

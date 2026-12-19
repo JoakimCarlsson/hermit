@@ -18,7 +18,7 @@ fn check_tokens(text: &str, tokens: usize) {
 #[test]
 fn definitions_are_terse() {
     let defs = ToolSet::definitions();
-    assert_eq!(defs.len(), 16);
+    assert_eq!(defs.len(), 23);
     for d in &defs {
         assert!(d.description.len() < 260, "{} is too wordy", d.name);
         assert_eq!(d.input_schema["type"], "object");

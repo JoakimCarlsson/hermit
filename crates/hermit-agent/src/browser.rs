@@ -1,13 +1,16 @@
 //! The browser: tab bookkeeping on top of one CDP connection.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::cdp::{Cdp, lock};
 use crate::diff::DiffMode;
+use crate::downloads::{self, Downloads};
 use crate::error::{Error, Result};
 use crate::page::{Outcome, Page};
 
@@ -33,6 +36,20 @@ struct BrowserState {
     active: Option<String>,
 }
 
+/// Starts a task feeding the browser's download events into `downloads`.
+fn follow_downloads(cdp: &Cdp, downloads: Arc<Downloads>) {
+    let mut rx = cdp.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if ev.session_id.is_none() => downloads.handle(&ev),
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
 /// A connection to one browser, reachable at any CDP endpoint.
 #[derive(Clone)]
 pub struct Browser {
@@ -40,6 +57,8 @@ pub struct Browser {
     cdp: Cdp,
     /// Tabs.
     state: Arc<Mutex<BrowserState>>,
+    /// Download bookkeeping shared with the pages.
+    downloads: Arc<Downloads>,
 }
 
 impl Browser {
@@ -47,15 +66,19 @@ impl Browser {
     /// `/json/version`), `host:port`, or a `ws://` URL.
     ///
     /// The first existing tab becomes active; a blank tab is created when
-    /// the browser has none.
+    /// the browser has none. Downloads are not redirected until
+    /// [`Browser::set_download_dir`] is called.
     ///
     /// # Errors
     /// Fails when the endpoint is unreachable or the handshake fails.
     pub async fn connect(endpoint: &str) -> Result<Browser> {
         let cdp = Cdp::connect(endpoint).await?;
+        let downloads = Arc::new(Downloads::new(downloads::default_dir()));
+        follow_downloads(&cdp, downloads.clone());
         let browser = Browser {
             cdp,
             state: Arc::new(Mutex::new(BrowserState::default())),
+            downloads,
         };
         let targets = browser.page_targets().await?;
         let first = match targets.first() {
@@ -65,6 +88,40 @@ impl Browser {
         browser.page(Some(&first)).await?;
         lock(&browser.state).active = Some(first);
         Ok(browser)
+    }
+
+    /// Makes the browser save downloads under `dir` (created when missing)
+    /// and report them. Responses of actions that trigger a download then
+    /// name the finished file.
+    ///
+    /// # Errors
+    /// Fails when the directory cannot be created or the browser refuses.
+    pub async fn set_download_dir(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let dir = std::fs::canonicalize(dir)?;
+        self.cdp
+            .send(
+                None,
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "allowAndName",
+                    "downloadPath": dir.display().to_string(),
+                    "eventsEnabled": true,
+                }),
+            )
+            .await?;
+        self.downloads.set_dir(dir);
+        Ok(())
+    }
+
+    /// The directory downloads are saved in.
+    pub fn download_dir(&self) -> PathBuf {
+        self.downloads.dir()
+    }
+
+    /// Paths of every download completed so far, in completion order.
+    pub fn downloads(&self) -> Vec<PathBuf> {
+        self.downloads.all()
     }
 
     /// Lists the browser's page targets.
@@ -140,7 +197,7 @@ impl Browser {
         if let Some(p) = lock(&self.state).pages.get(&wanted) {
             return Ok(p.clone());
         }
-        let page = Page::attach(&self.cdp, &wanted).await?;
+        let page = Page::attach(&self.cdp, &wanted, self.downloads.clone()).await?;
         lock(&self.state).pages.insert(wanted.clone(), page.clone());
         Ok(page)
     }

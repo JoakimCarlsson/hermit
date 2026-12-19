@@ -9,8 +9,11 @@
 pub mod actions;
 pub mod browser;
 pub mod cdp;
+pub mod content;
 pub mod diff;
+pub mod downloads;
 pub mod error;
+mod input;
 pub mod keys;
 pub mod output;
 pub mod page;
