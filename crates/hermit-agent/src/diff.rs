@@ -1,5 +1,6 @@
 //! Snapshot diffs: unified-diff-like hunks with three lines of context.
 
+use crate::output::{DIFF_INLINE, OutputStore, SNAPSHOT_INLINE};
 use crate::snapshot::Rendered;
 
 /// Lines of context around each change.
@@ -27,6 +28,17 @@ impl Diff {
             Diff::Unchanged => "no change".to_string(),
             Diff::Hunks(h) => format!("diff:\n{h}"),
             Diff::Full(s) => format!("snapshot:\n{s}"),
+        }
+    }
+
+    /// Like [`Diff::render`], but a diff above [`DIFF_INLINE`] bytes or a
+    /// snapshot above [`SNAPSHOT_INLINE`] bytes is cut at a line boundary and
+    /// stored whole in `store` (see [`OutputStore::cap`]).
+    pub fn render_capped(&self, store: &OutputStore) -> String {
+        match self {
+            Diff::Unchanged => self.render(),
+            Diff::Hunks(h) => format!("diff:\n{}", store.cap(h, DIFF_INLINE)),
+            Diff::Full(s) => format!("snapshot:\n{}", store.cap(s, SNAPSHOT_INLINE)),
         }
     }
 }

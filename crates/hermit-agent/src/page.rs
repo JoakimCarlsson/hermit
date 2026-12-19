@@ -12,6 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::cdp::{Cdp, Event, lock};
 use crate::diff::{self, Diff};
 use crate::error::{Error, Result};
+use crate::output::OutputStore;
 use crate::refs::{RefEntry, RefTable, format_ref, parse_ref};
 use crate::settle::{INSTALL_JS, SettleKind, Settled};
 use crate::snapshot::{AxTree, FrameAx, Rendered, SnapshotOptions, render};
@@ -78,6 +79,17 @@ impl Outcome {
     /// the message, an optional `url:` line, one `dialog:` line per dialog
     /// and finally the diff (`no change`, hunks, or the full snapshot).
     pub fn render(&self) -> String {
+        self.render_with(self.diff.render())
+    }
+
+    /// Like [`Outcome::render`] with the diff cut to the inline caps; what
+    /// does not fit is stored in `store` (see [`Diff::render_capped`]).
+    pub fn render_capped(&self, store: &OutputStore) -> String {
+        self.render_with(self.diff.render_capped(store))
+    }
+
+    /// Joins the message, url, dialog lines and an already rendered diff.
+    fn render_with(&self, diff: String) -> String {
         let mut out = vec![format!("ok: {}", self.message)];
         if self.url_changed {
             out.push(format!("url: {}", self.url));
@@ -90,7 +102,7 @@ impl Outcome {
                 if d.accepted { "accepted" } else { "dismissed" }
             ));
         }
-        out.push(self.diff.render());
+        out.push(diff);
         out.join("\n")
     }
 }

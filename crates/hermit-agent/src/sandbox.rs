@@ -18,6 +18,7 @@ use crate::actions::{ScrollOptions, WaitOptions};
 use crate::browser::Browser;
 use crate::cdp::lock;
 use crate::error::{Error, Result};
+use crate::output::OutputStore;
 use crate::page::{Mark, Outcome};
 use crate::snapshot::SnapshotOptions;
 
@@ -114,6 +115,17 @@ pub struct RunOutcome {
 impl RunOutcome {
     /// Renders result, logs, error and final diff as response text.
     pub fn render(&self) -> String {
+        self.render_with(|o| o.diff.render())
+    }
+
+    /// Like [`RunOutcome::render`] with the final diff cut to the inline
+    /// caps; what does not fit is stored in `store`.
+    pub fn render_capped(&self, store: &OutputStore) -> String {
+        self.render_with(|o| o.diff.render_capped(store))
+    }
+
+    /// Renders the result with `diff` turning the final outcome into text.
+    fn render_with(&self, diff: impl Fn(&Outcome) -> String) -> String {
         let mut out = Vec::new();
         match (&self.error, &self.value) {
             (Some(e), _) => out.push(format!("error: {e}")),
@@ -136,7 +148,7 @@ impl RunOutcome {
                     if d.accepted { "accepted" } else { "dismissed" }
                 ));
             }
-            out.push(o.diff.render());
+            out.push(diff(o));
         }
         out.join("\n")
     }

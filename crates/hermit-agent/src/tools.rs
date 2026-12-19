@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::actions::{ScrollOptions, WaitOptions};
 use crate::browser::Browser;
 use crate::error::{Error, Result};
-use crate::output::{INLINE_LIMIT, OutputStore};
+use crate::output::{INLINE_LIMIT, OutputStore, SNAPSHOT_INLINE};
 use crate::sandbox::{self, RunOptions};
 use crate::snapshot::SnapshotOptions;
 
@@ -467,47 +467,51 @@ impl ToolSet {
                 if text.is_empty() {
                     "(empty page)".to_string()
                 } else {
-                    text
+                    self.store.cap(&text, SNAPSHOT_INLINE)
                 }
             }
             "navigate" => {
                 let a: NavigateArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
-                page.navigate(&a.url).await?.render()
+                page.navigate(&a.url).await?.render_capped(&self.store)
             }
             "click" => {
                 let a: RefArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
-                page.click(&a.reference).await?.render()
+                page.click(&a.reference).await?.render_capped(&self.store)
             }
             "hover" => {
                 let a: RefArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
-                page.hover(&a.reference).await?.render()
+                page.hover(&a.reference).await?.render_capped(&self.store)
             }
             "type" => {
                 let a: TypeArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
                 page.type_text(a.reference.as_deref(), &a.text)
                     .await?
-                    .render()
+                    .render_capped(&self.store)
             }
             "fill" => {
                 let a: ValueArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
-                page.fill(&a.reference, &a.value).await?.render()
+                page.fill(&a.reference, &a.value)
+                    .await?
+                    .render_capped(&self.store)
             }
             "select" => {
                 let a: ValueArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
-                page.select(&a.reference, &a.value).await?.render()
+                page.select(&a.reference, &a.value)
+                    .await?
+                    .render_capped(&self.store)
             }
             "press" => {
                 let a: PressArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
                 page.press(&a.key, &a.modifiers, a.reference.as_deref())
                     .await?
-                    .render()
+                    .render_capped(&self.store)
             }
             "scroll" => {
                 let a: ScrollArgs = parse(args)?;
@@ -518,7 +522,7 @@ impl ToolSet {
                     amount: a.amount,
                 })
                 .await?
-                .render()
+                .render_capped(&self.store)
             }
             "wait_for" => {
                 let a: WaitArgs = parse(args)?;
@@ -531,12 +535,12 @@ impl ToolSet {
                     timeout_ms: a.timeout_ms,
                 })
                 .await?
-                .render()
+                .render_capped(&self.store)
             }
             "tab_open" => {
                 let a: TabOpenArgs = parse(args)?;
                 let (page, outcome) = self.browser.open(a.url.as_deref().unwrap_or("")).await?;
-                format!("tab: {}\n{}", page.id(), outcome.render())
+                format!("tab: {}\n{}", page.id(), outcome.render_capped(&self.store))
             }
             "tab_close" => {
                 let a: TabCloseArgs = parse(args)?;
@@ -576,7 +580,9 @@ impl ToolSet {
                 if let Some(ms) = a.timeout_ms {
                     opts.budget = Duration::from_millis(ms.min(MAX_RUN_MS));
                 }
-                sandbox::run(&self.browser, &a.script, opts).await?.render()
+                sandbox::run(&self.browser, &a.script, opts)
+                    .await?
+                    .render_capped(&self.store)
             }
             "read_output" => {
                 let a: ReadArgs = parse(args)?;

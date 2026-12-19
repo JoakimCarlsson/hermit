@@ -153,3 +153,51 @@ async fn tools_default_to_interactive_snapshots() {
     assert!(script.text.contains("result: 4"), "{}", script.text);
     env.close().await;
 }
+
+/// A navigate response above the snapshot cap shows the first lines, one
+/// note with the omitted counts and an output id, and the rest is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn navigate_snapshot_is_capped() {
+    let env = Env::new().await;
+    let tools = ToolSet::from_browser(env.browser.clone(), ToolOptions::default());
+    let page = "data:text/html,<body><script>for(let i=0;i<1500;i++){const b=document.createElement('button');b.textContent='button number '+i;document.body.appendChild(b)}</script></body>";
+    let r = tools.call("navigate", json!({"url": page})).await.unwrap();
+    check_tokens(&r.text, r.tokens);
+    assert!(r.text.len() < 16_500, "{} bytes", r.text.len());
+    assert!(r.text.contains("button \"button number 0\""), "{}", r.text);
+    assert!(!r.text.contains("button number 1499"), "{}", r.text);
+    let note = r.text.lines().rev().nth(1).unwrap();
+    assert!(
+        note.contains("lines (~") && note.contains("omitted"),
+        "{note}"
+    );
+    assert!(note.contains("output stored as out-1"), "{note}");
+    assert!(note.contains("grep or read_output"), "{note}");
+    let rest = tools
+        .call("read_output", json!({"id": "out-1", "offset": 15000}))
+        .await
+        .unwrap();
+    assert!(rest.text.contains("button number"), "{}", rest.text);
+    env.close().await;
+}
+
+/// A diff above the diff cap is cut the same way, at 10 KB.
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_is_capped() {
+    let env = Env::new().await;
+    let tools = ToolSet::from_browser(env.browser.clone(), ToolOptions::default());
+    let page = "data:text/html,<body><button id=go onclick=\"for(let i=0;i<1500;i++){const b=document.createElement('button');b.textContent='added button '+i;document.body.appendChild(b)}\">Go</button></body>";
+    let nav = tools.call("navigate", json!({"url": page})).await.unwrap();
+    let go = ref_in(&nav.text, "button \"Go\"");
+    let r = tools.call("click", json!({"ref": go})).await.unwrap();
+    check_tokens(&r.text, r.tokens);
+    assert!(r.text.contains("diff:\n"), "{}", r.text);
+    assert!(r.text.len() < 11_500, "{} bytes", r.text.len());
+    assert!(r.text.contains("added button 0"), "{}", r.text);
+    assert!(
+        r.text.contains("omitted; output stored as out-1"),
+        "{}",
+        r.text
+    );
+    env.close().await;
+}
