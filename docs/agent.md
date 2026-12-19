@@ -12,17 +12,21 @@ Layers, from the bottom:
 | --- | --- |
 | `cdp` | one websocket, flat sessions, request/response correlation, events |
 | `snapshot`, `refs`, `diff` | accessibility snapshot, stable refs, diffs |
-| `settle`, `page`, `actions` | settling, dialogs, `Page` actions |
+| `clickable` | clickable elements that have no ARIA role |
+| `settle`, `page`, `actions`, `input` | settling, dialogs, `Page` actions (click, type, drag, upload, ...) |
+| `content` | `grep`, readable page content, PDF export |
+| `downloads` | download directory and completed downloads |
 | `browser` | tabs |
 | `sandbox` | the `run` JavaScript sandbox |
-| `output` | store for oversized results |
-| `tools` | transport-neutral tool layer (`ToolSet`) for MCP or any other transport |
+| `output` | store and inline caps for large results |
+| `definitions`, `tools` | transport-neutral tool layer (`ToolSet`) for MCP or any other transport |
 
 ## Snapshot format
 
 `Accessibility.getFullAXTree` is called for the main frame and every child
-frame; child frames are attached under their `<iframe>` node. Each kept node is
-one line, two spaces of indent per depth level:
+frame (concurrently, together with the clickable pass below); child frames are
+attached under their `<iframe>` node. Each kept node is one line, two spaces of
+indent per depth level:
 
 ```
 - document "Login" [ref=e1]
@@ -36,7 +40,8 @@ one line, two spaces of indent per depth level:
 interactive mode for links, ` -> target`.
 
 * Roles are the browser's AX roles lower-cased; `StaticText` is shown as
-  `text` and `RootWebArea` as `document`.
+  `text`, `RootWebArea` as `document`, and elements without a role that react
+  to clicks as `clickable` (see below).
 * Names are whitespace-collapsed, quotes escaped, and cut at 200 characters
   (`…`). A node without a name has no quoted part.
 * Attributes: `level` (headings), `checked`, `expanded`, `pressed` (any value),
@@ -49,13 +54,59 @@ interactive mode for links, ` -> target`.
 * **Interactive mode** (`interactive: true`, the default in the tools) keeps only controls (`button`,
   `link`, `textbox`, `searchbox`, `checkbox`, `radio`, `combobox`, `listbox`,
   `option`, `slider`, `switch`, `tab`, `menuitem*`, `spinbutton`, `treeitem`),
-  headings, and live regions (`alert`, `alertdialog`, `status`, whose text is
-  shown as their name). Static text and layout nodes are dropped; their
-  children are re-parented to the nearest kept ancestor.
-* Links in interactive mode end with ` -> target`: a **path** (with query and
-  fragment) when the link is same-origin with the page, the full URL otherwise.
+  `clickable` elements, headings, and live regions (`alert`, `alertdialog`,
+  `status`, whose text is shown as their name). Static text and layout nodes
+  are dropped; their children are re-parented to the nearest kept ancestor.
+  **Refs are minted only for controls, clickables and headings**: live regions
+  carry no ref, so the numbering of an interactive snapshot is dense.
 * `max_depth` keeps lines up to that depth (0 is the top level, counted in
   rendered lines).
+
+### Clickable elements without a role
+
+Pages often build buttons from `div`s and `span`s. One in-page pass after
+every snapshot lists elements whose computed `cursor` is `pointer` (and whose
+parent's is not, so only the outermost element of a clickable region counts)
+or that have an `onclick` handler. An element qualifies when it is visible, has
+a text, `aria-label` or `title`, and neither is nor contains a native or ARIA
+control. The pass stops after 40 ms, 8 000 elements or 200 hits, so its cost is
+bounded; the elements are turned into backend node ids with
+`Runtime.getProperties` and `DOM.describeNode` (pipelined, in parallel with the
+accessibility tree fetch) and matched against accessibility nodes, which then
+get the role `clickable` and the label as name:
+
+```
+- clickable "Buy now $5" [ref=e2]
+- clickable "Toggle menu" [ref=e3]
+```
+
+Limits: only the main frame is scanned, and handlers added with
+`addEventListener` on an element whose cursor is not `pointer` are not seen.
+`page.find({role: "clickable", name})` finds them, and a stale `clickable` ref
+is recovered like any other.
+
+### Link targets
+
+Links in interactive mode end with ` -> target`: a **path** (with query and
+fragment) when the link is same-origin with the page, the full URL otherwise.
+To save tokens the target is left out when it adds nothing:
+
+* it is empty, `#`, or a `javascript:` URL;
+* it is a same-page `#fragment` and the link has a name (`[12]` footnote
+  markers); an unnamed link keeps it;
+* it repeats the previous link's target (for example "3 hours ago" followed
+  by "112 comments"), or it is implied by the name: the last path segment, a
+  query value or the fragment spells the name ignoring case, punctuation and a
+  trailing `(qualifier)` (`/wiki/Memory_safety` for "memory safety",
+  `/user?id=grej` for "grej"), or the name is the URL itself.
+
+A kept target is cut at 80 characters with `…`. Consecutive unnamed links with
+the same target as the link line before them are collapsed into the first.
+
+Measured on https://news.ycombinator.com (interactive `navigate`, 203 lines):
+~4.3k tokens before, ~3.5k now. Wikipedia's Rust article (interactive):
+~50.4k tokens before, ~28k now, of which the response shows the first ~5k
+(see Inline caps). The full tree of the HN page is 611 lines (~7.6k tokens).
 
 Snapshots are **interactive by default** wherever an agent sees them: the
 `snapshot` tool (`interactive: false` gives the full tree), the snapshots and
@@ -64,14 +115,7 @@ snapshot and starts interactive; an explicit full snapshot switches that tab to
 full until the next explicit one), and `page.snapshot()` in the sandbox. The
 library call `Page::snapshot` takes explicit `SnapshotOptions`, whose `Default`
 is the full tree. Layout tables (`layouttable*`), separator text such as `|`,
-and unnamed wrappers never appear in either mode; in interactive mode the only
-non-actionable lines are headings and live regions, and live regions carry no
-ref. Measured on https://news.ycombinator.com: the `navigate` response was a
-full non-interactive snapshot of 627 lines (~9.1k tokens, with `layouttable`,
-`layouttablerow` and `"|"` text lines); it is now 203 lines (~4.3k tokens, almost
-all of it link URLs). The full tree is 611 lines (~7.6k tokens) after layout
-tables were flattened. Wikipedia's Rust article: 7861 lines (~120k tokens)
-full, 1737 lines (~50k) interactive.
+and unnamed wrappers never appear in either mode.
 
 ## Refs
 
@@ -118,6 +162,39 @@ their whole line, because a changed announcement is meaningful.
 
 Without an earlier snapshot the response carries the full snapshot.
 
+### Diff modes
+
+Every action tool (`navigate`, `click`, `hover`, `type`, `fill`, `select`,
+`press`, `scroll`, `wait_for`, `check`, `drag`, `upload`, `tab_open`, `run`)
+takes `diff`:
+
+| `diff` | Response |
+| --- | --- |
+| `"full"` (default) | message, url, dialogs, downloads, then the diff or snapshot above |
+| `"summary"` | one line: `ok: clicked e5; +3 -1 lines; url: ...; dialog: ...; download: ...` (`no change` instead of the counts when nothing changed; a URL change counts the whole new snapshot as added and the old one as removed) |
+| `"none"` | `ok: message` plus url-independent facts (dialogs, downloads); **no snapshot or diff work** beyond settling |
+
+With `none` the stored baseline is not updated, so the next full diff is
+measured against the last snapshot taken. In the library, `Page::with_diff`
+returns a handle in that mode.
+
+### Inline caps
+
+The output store (below) is also how responses stay small. Snapshots (the
+`snapshot` tool, the full snapshots of `navigate`/`tab_open` and of a URL
+change inside any action response, and the final snapshot of `run`) show at
+most **15 000 bytes** (~5 000 tokens) inline; diffs at most **10 000 bytes**.
+Beyond that the text is cut at a line boundary, stored whole, and followed by
+one line:
+
+```
+… 1436 lines (~30967 tokens) omitted; output stored as out-1; use grep or read_output {"id":"out-1","offset":14902}
+```
+
+`grep` searches the *current* page (with refs), `read_output` reads the stored
+text by byte offset. `run` results keep the hard rule: anything above 30 000
+bytes is stored whole and replaced by a preview.
+
 ## Settle
 
 After an action the page counts as ready once **100 ms** pass without a DOM
@@ -130,9 +207,16 @@ at **600 ms** after an action and **1.5 s** after a navigation. When the main
 frame is loading (for example a form submit navigated), the wait is extended to
 the navigation cap. `navigate` additionally waits (up to 15 s) for the load
 event before settling. A response reports how long settling took through
-`Outcome::settle_ms` and whether the cap ended it. `wait_for` polls every 20 ms
-and does not settle when its condition already holds. Inside `run` the settle
-wait is deferred (see below).
+`Outcome::settle_ms` and whether the cap ended it.
+
+**Light actions** (`hover`, `scroll`) settle after **30 ms** when nothing in
+the page mutated since the action ended; a later mutation falls back to the
+100 ms rule (same cap). Effects of such actions that arrive later than 30 ms
+(a lazy-load fetch after a scroll) show up in the next response's diff.
+
+`wait_for` polls every 20 ms and does not settle when its condition already
+holds. `check` on a control that already has the wanted state does not settle
+either. Inside `run` the settle wait is deferred (see below).
 
 ## Dialogs
 
@@ -146,28 +230,79 @@ trapped). Dialogs are reported once.
 
 ## Actions
 
-On `Page` (all return an `Outcome` with message, URL, dialogs and diff):
-`navigate`, `click`, `hover`, `type_text`, `fill`, `select`, `press`, `scroll`,
-`wait_for`; plus `snapshot`, `find`, `eval`, `text`, `url`, `screenshot`.
-On `Browser`: `tabs`, `open`, `close`, `select`, `page`, `active`.
+On `Page` (all return an `Outcome` with message, URL, dialogs, downloads and
+diff): `navigate`, `click`, `click_at`, `hover`, `type_text`, `fill`, `select`,
+`check`, `press`, `scroll`, `drag`, `upload`, `wait_for`; plus `snapshot`,
+`find`, `grep`, `read_content`, `eval`, `text`, `url`, `screenshot`, `pdf`.
+On `Browser`: `tabs`, `open`, `close`, `select`, `page`, `active`,
+`set_download_dir`, `download_dir`, `downloads`.
 
 * `click`/`hover` scroll the element into view and use the centre of its box
-  model with real `Input.dispatchMouseEvent` events.
+  model with real `Input.dispatchMouseEvent` events (the three events of a
+  click are sent back to back). `click_at(x, y)` clicks viewport coordinates.
 * `type_text` focuses the element (caret at the end) and sends one
   `Input.dispatchKeyEvent` down/up pair per character; `\n` is Enter, `\t` Tab.
 * `fill` sets the value through the native setter and fires `input` and
   `change`.
 * `select` picks a `<select>` option by value or label (the ref may be the
   select or one of its options).
+* `check(ref, checked)` brings a checkbox, radio button or ARIA checkable
+  (`aria-checked`) into the wanted state, clicking only when it differs; it
+  fails for non-checkables, for unchecking a radio button, and when the click
+  did not change the state.
 * `press` takes `Enter`, `Tab`, `Escape`, `Backspace`, `Delete`, arrows,
   `Home`/`End`/`PageUp`/`PageDown`, `F1`-`F12`, `Space`, single characters, and
   chords like `Control+a` or `Ctrl+Shift+Tab` (extra modifiers can be given
   separately: `Alt`, `Control`, `Meta`, `Shift`).
 * `scroll` scrolls an element into view or the page `up|down|left|right|top|bottom`
   by `amount` pixels (default 80 % of the viewport).
-* `wait_for` polls every 50 ms for visible text, a CSS selector or a ref
+* `drag(from, to)` presses on the centre of one element, moves in six steps to
+  the centre of the other and releases. Both must be in view. HTML5 drag and
+  drop (`draggable`, images, links) is completed through `Input.setInterceptDrags`:
+  the browser's `dragIntercepted` data is replayed as `dragEnter`, `dragOver`
+  and `drop` events on the target.
+* `upload(ref, paths)` sets the files of an `<input type=file>` with
+  `DOM.setFileInputFiles` (paths are made absolute, missing files fail).
+* `wait_for` polls every 20 ms for visible text, a CSS selector or a ref
   (`gone: true` waits for absence); default timeout 5 s, maximum 60 s.
 * Screenshots (`Page.captureScreenshot`, PNG) are taken only when asked.
+
+### Reading the page
+
+* `grep(pattern, over, limit)` filters lines with a regular expression
+  (the `regex` crate, which was already in the dependency graph; matching is
+  case-insensitive, `(?-i)` switches that off; patterns are anchored on the
+  trimmed line, so `^- button` works). `over` is `snapshot` (default: the lines
+  of the **full** tree with refs, so a hit can be acted on; the remembered
+  snapshot and view are not changed) or `text` (the lines of the visible
+  text). At most `limit` lines (default 100) come back, each cut at 300
+  characters, followed by `… N more matches` when there were more; no hit is
+  `no match`.
+* `read_content(format, selector, max_chars)` runs an injected walker over the
+  page or the element of a CSS selector, skipping hidden elements (`hidden`,
+  `aria-hidden`, `display: none`), scripts and styles: `text` is the visible
+  text with collapsed blank lines, `markdown` has `#` headings, `[text](path)`
+  links (same-origin targets as paths, none for `#` or `javascript:`), `-` and
+  `1.` lists with nesting, paragraphs, `**bold**`, `*italic*`, `` `code` ``,
+  fenced `pre` blocks, `> ` quotes and tables as `| a | b |` rows, and `links`
+  has one `- text -> target` line per link. `max_chars` cuts the content (and
+  says so). The tool shows at most 15 000 bytes inline and stores the rest.
+* `eval(js)` evaluates JavaScript and returns the JSON value (promises are
+  awaited); the `evaluate` tool prints it compactly, capped like `read`.
+* `pdf(path)` saves `Page.printToPDF` output; without a path the file is
+  `page-<millis>.pdf` in the download directory.
+
+### Downloads
+
+`Browser::set_download_dir(dir)` (the `ToolSet::connect*` constructors call it
+with `ToolOptions::download_dir`, default `~/.cache/hermit/downloads`) sends
+`Browser.setDownloadBehavior` with `allowAndName` and events enabled. The
+browser saves a download under its guid; when `Browser.downloadProgress`
+reports it complete, it is renamed to the suggested file name (`name (1).ext`
+when taken). Every response that follows a download waits (up to 10 s) for
+running downloads and then says `download: /path/report.txt`, once. The
+setting is browser-wide; `Browser::downloads()` and `page.downloads()` list
+all completed downloads.
 
 ## The `run` sandbox
 
@@ -175,13 +310,18 @@ On `Browser`: `tabs`, `open`, `close`, `select`, `page`, `active`.
 `async` function in QuickJS (rquickjs). In scope:
 
 ```
-page.navigate(url)                       page.click(ref)       page.hover(ref)
-page.type(ref|null, text)                page.fill(ref, text)  page.select(ref, valueOrLabel)
+page.navigate(url)                       page.click(ref | {x, y})   page.hover(ref)
+page.type(ref|null, text)                page.fill(ref, text)       page.select(ref, valueOrLabel)
+page.check(ref, on = true)               page.drag(fromRef, toRef)  page.upload(ref, paths)
 page.press(key, {modifiers, ref} | [modifiers])
 page.scroll({ref, direction, amount})    page.waitFor({text|selector|ref, gone, timeout})
 page.snapshot({interactive, maxDepth})   -> string
 page.find({role, name, exact, nth})      -> ref string
-page.url()  page.text()  page.evaluate(js)   -> JSON value
+page.grep(regex, {over, limit} | over)   -> array of lines
+page.read({format, selector, max_chars} | format) -> string
+page.url()  page.text()  page.evaluate(js)  -> JSON value
+page.pdf(path?)                          -> path
+page.downloads()                         -> array of paths
 browser.tabs()  browser.open(url)  browser.close(id)  browser.select(id)  browser.page(id)
 log(...)                                 console.log is an alias
 ```
@@ -192,12 +332,12 @@ methods resolve to `{message}` only, never a diff or a snapshot; failures
 throw ordinary exceptions (`try/catch` works). Inside a script, actions skip
 the snapshot/diff work and **defer their settle wait**: the wait (100 ms after
 the later of the last DOM mutation and the end of the action, same caps) is
-paid once, before the next read (`find`, `snapshot`, `text`, `url`,
-`evaluate`) or when the script ends. A successful `waitFor` counts as a
-synchronisation point and clears the owed wait; a `waitFor` that is already
-true does not settle at all. Changes made through `evaluate` are not waited
-for. `page.snapshot()` is interactive unless called with `{interactive:
-false}`.
+paid once, before the next read (`find`, `snapshot`, `grep`, `read`, `text`,
+`url`, `evaluate`, `pdf`) or when the script ends. A successful `waitFor`
+counts as a synchronisation point and clears the owed wait; a `waitFor` that
+is already true does not settle at all. Changes made through `evaluate` are
+not waited for. `page.snapshot()` is interactive unless called with
+`{interactive: false}`.
 
 Limits: one **wall-clock budget** covers the whole script (default 30 s,
 `RunOptions::budget`, `timeout_ms` in the tool): an interrupt handler stops
@@ -206,7 +346,8 @@ limited to **64 MiB**. The script returns JSON (`return value`).
 
 The response has the script's return value (`result: ...`), the `log` lines,
 and **one** diff of the active page versus before the script (a full snapshot if
-the active tab changed). Errors, budget and memory failures appear as
+the active tab changed; `RunOptions::diff` / the `diff` argument picks `full`,
+`summary` or `none`). Errors, budget and memory failures appear as
 `error: ...` in the same response, still with logs and diff.
 
 Example login:
@@ -225,12 +366,14 @@ return { url: await page.url(), welcome: await page.find({ role: "heading", name
 
 ## Output store
 
-Any tool result longer than **30 000 UTF-8 bytes** is stored in memory
+Any `run` result longer than **30 000 UTF-8 bytes** is stored in memory
 (optionally also under a directory given in `ToolOptions::output_dir`, for
 example `~/.cache/hermit/outputs`) and replaced by a response naming its id
-(`out-1`, `out-2`, ...), size and a 600-byte preview. `read_output {id, offset,
-limit}` returns a slice (byte offsets, moved to character boundaries; at most
-20 000 bytes per call) and says where to continue.
+(`out-1`, `out-2`, ...), size and a 600-byte preview. Snapshots, diffs and
+`read` content are capped inline instead (see Inline caps) and stored the same
+way. `read_output {id, offset, limit}` returns a slice (byte offsets, moved to
+character boundaries; at most 20 000 bytes per call) and says where to
+continue.
 
 ## Token estimate
 
@@ -240,32 +383,85 @@ up; `ToolResponse::tokens` carries the same number.
 
 ## Tools
 
-`ToolSet::connect(endpoint)`, `ToolSet::definitions()`,
-`ToolSet::call(name, args)`. Every page tool accepts an optional `tab` (tab id).
+`ToolSet::connect(endpoint)`, `ToolSet::definitions()` (= `definitions_for(Profile::Full)`),
+`ToolSet::definitions_for(profile)`, `ToolSet::call(name, args)`. Every page
+tool accepts an optional `tab` (tab id); every action tool an optional `diff`.
 
 | Tool | Arguments |
 | --- | --- |
 | `snapshot` | `interactive?` (default true), `max_depth?` |
+| `grep` | `pattern`, `over?` (`snapshot`\|`text`), `limit?` |
+| `read` | `format?` (`text`\|`markdown`\|`links`), `selector?`, `max_chars?` |
+| `evaluate` | `js` |
 | `navigate` | `url` |
-| `click`, `hover` | `ref` |
+| `click` | `ref?` or `x`, `y` |
+| `hover` | `ref` |
 | `type` | `text`, `ref?` |
 | `fill` | `ref`, `text` |
 | `select` | `ref`, `value` |
+| `check` | `ref`, `checked?` (default true) |
 | `press` | `key`, `modifiers?[]`, `ref?` |
 | `scroll` | `ref?`, `direction?`, `amount?` |
+| `drag` | `from`, `to` |
+| `upload` | `ref`, `paths[]` |
 | `wait_for` | `text?` / `selector?` / `ref?` (exactly one), `gone?`, `timeout_ms?` |
 | `tab_open` | `url?` |
 | `tab_close` | `id` |
 | `tab_list` | none |
 | `screenshot` | `full_page?` (the response carries PNG bytes) |
+| `pdf` | `path?` |
 | `run` | `script`, `timeout_ms?` |
 | `read_output` | `id`, `offset?`, `limit?` |
 
-## Tests
+### Profiles
+
+`Profile::Full` lists all 23 tools with the shortest descriptions that say what
+they do; properties carry no description when the name says it (`ref`, `tab`),
+and `diff`, `over`, `format` and `direction` are enums. Estimated size of the
+listing (JSON bytes / 3, `cargo run -p hermit-agent --example bench -- defs`):
+
+| Listing | Before | Now |
+| --- | --- | --- |
+| the 16 original tools | 4 905 B, ~1 635 tokens | 4 201 B, ~1 400 tokens (with `diff` on 11 of them) |
+| all tools (23) | 8 240 B, ~2 746 tokens (old style) | 6 103 B, ~2 034 tokens |
+| `run` + `read_output` | 770 B, ~256 tokens (names only) | 1 474 B, ~491 tokens (complete reference) |
+
+`Profile::Run` lists only `run` and `read_output`. The `run` description is a
+complete reference of the sandbox (actions, reads, tabs, `log`, errors, the
+30 KB rule), so an agent that only ever calls `run` needs nothing else, at
+about a quarter of the Full listing. Every tool stays callable whatever was
+listed. `hover` and `select` remain separate tools (instead of flags on `click`
+and `fill`) because transports validate a call against the listing.
+
+## Tests and benchmarks
 
 `cargo test -p hermit-agent` serves `tests/fixtures/*.html` from a local
 server and drives a real browser. With `HERMIT_TEST_CDP=http://127.0.0.1:PORT`
 the tests attach to that browser; otherwise they launch `/usr/bin/chromium`
 (`HERMIT_TEST_BROWSER` overrides) headless with a profile under
 `~/.cache/scratch/hermit`, share it between tests of a binary, and kill it and
-delete the profile when the last test finishes.
+delete the profile when the last test finishes. `tests/downloads.rs` is its own
+binary because the download directory is browser-wide.
+
+`cargo run -p hermit-agent --example bench -- defs` prints the definition sizes
+per profile, `-- pages [URL...]` the interactive `navigate` response of real
+pages (and dumps them under `~/.cache/scratch/hermit/bench-pages`), and
+`-- latency [RUNS]` the median latency per tool on the login fixture:
+
+| Tool | Before (ms) | Now (ms) |
+| --- | --- | --- |
+| `navigate` | 144 | 141-147 |
+| `snapshot` | 4-6 | 5-7 |
+| `fill`, `type`, `press`, `click` | 111-117 | 111-117 |
+| `hover`, `scroll` | 109-113 | 39-44 |
+| `wait_for` (already true) | 7 | 7-8 |
+
+(Medians of 25 runs; before and now were run alternately on the same busy
+machine, which is why the absolute numbers are higher than on an idle one.)
+
+Where the time went: the 100 ms quiet time of settling dominates every action,
+so the savings are the 30 ms light settle, the pipelined mouse and key events
+(down and up of a key, the three events of a click, scroll plus box model),
+concurrent per-frame accessibility fetches, and the concurrently started
+domain set-up of a new tab. The clickable pass adds about 2-4 ms to a
+snapshot.
