@@ -20,6 +20,17 @@ pub const PRIVACY_SWITCHES: &[&str] = &[
 /// Switches that are not about the network and are always passed.
 pub const BASE_SWITCHES: &[&str] = &["use-mock-keychain", "no-first-run"];
 
+/// Chromium's on-device model performance probe and the value that skips it.
+///
+/// Three minutes after start Chromium launches its on-device model service to
+/// classify the GPU (`PerformanceClassifier::ScheduleEvaluation`), whatever the
+/// state of the model features. In a headless run without a usable GPU the
+/// service logs `Unable to get gpu adapter` and Dawn's Vulkan loader errors.
+/// Passing a class (`8` is `kGpuBlocked`, the value Chrome for Testing uses)
+/// marks the classification complete at start-up, so the service never starts.
+/// The probe is local, so this holds with `--allow-vendor-services` too.
+pub const PERFORMANCE_CLASS_SWITCH: (&str, &str) = ("optimization-guide-performance-class", "8");
+
 /// Features that are disabled whatever the privacy setting is.
 pub const BASE_DISABLED_FEATURES: &[&str] = &["MediaRouter", "Translate"];
 
@@ -95,11 +106,19 @@ pub fn disable_features_value(private: bool) -> String {
 /// Returns the Chromium switches for the browser process.
 ///
 /// `has_display` tells whether an X server is reachable, which decides the
-/// Ozone platform in headless and offscreen mode. The privacy switches are
+/// Ozone platform in headless and offscreen mode (without one the GPU process
+/// is pointed at SwiftShader, as ANGLE would otherwise try to open an X display
+/// and the GPU process would exit repeatedly). The privacy switches are
 /// left out when `options.allow_vendor_services` is set.
 #[must_use]
 pub fn browser_switches(options: &CliOptions, has_display: bool) -> Vec<Switch> {
-    let mut switches: Vec<Switch> = vec![("password-store", Some("basic".into()))];
+    let mut switches: Vec<Switch> = vec![
+        ("password-store", Some("basic".into())),
+        (
+            PERFORMANCE_CLASS_SWITCH.0,
+            Some(PERFORMANCE_CLASS_SWITCH.1.into()),
+        ),
+    ];
     switches.extend(BASE_SWITCHES.iter().map(|name| (*name, None)));
     if !options.allow_vendor_services {
         switches.extend(PRIVACY_SWITCHES.iter().map(|name| (*name, None)));
@@ -115,6 +134,8 @@ pub fn browser_switches(options: &CliOptions, has_display: bool) -> Vec<Switch> 
         switches.push(("ozone-platform", Some("x11".into())));
     } else if options.mode != crate::cli::Mode::Window {
         switches.push(("ozone-platform", Some("headless".into())));
+        switches.push(("use-angle", Some("swiftshader".into())));
+        switches.push(("enable-unsafe-swiftshader", None));
     }
     switches
 }
@@ -214,7 +235,23 @@ mod tests {
         );
     }
 
-    /// The Ozone platform follows the display and the mode.
+    /// The performance class override is passed with and without vendor services.
+    #[test]
+    fn performance_class_override_is_always_passed() {
+        for allow_vendor_services in [false, true] {
+            let options = CliOptions {
+                allow_vendor_services,
+                ..CliOptions::default()
+            };
+            let switches = browser_switches(&options, false);
+            assert_eq!(
+                find(&switches, PERFORMANCE_CLASS_SWITCH.0),
+                Some(&Some(PERFORMANCE_CLASS_SWITCH.1.to_string()))
+            );
+        }
+    }
+
+    /// The Ozone platform and the software GL backend follow the display and the mode.
     #[test]
     fn ozone_platform_follows_display_and_mode() {
         let headless = browser_switches(&CliOptions::default(), false);
@@ -222,19 +259,24 @@ mod tests {
             find(&headless, "ozone-platform"),
             Some(&Some("headless".to_string()))
         );
+        assert_eq!(
+            find(&headless, "use-angle"),
+            Some(&Some("swiftshader".to_string()))
+        );
+        assert_eq!(find(&headless, "enable-unsafe-swiftshader"), Some(&None));
         let displayed = browser_switches(&CliOptions::default(), true);
         assert_eq!(
             find(&displayed, "ozone-platform"),
             Some(&Some("x11".to_string()))
         );
+        assert_eq!(find(&displayed, "use-angle"), None);
         let window = CliOptions {
             mode: Mode::Window,
             ..CliOptions::default()
         };
-        assert_eq!(
-            find(&browser_switches(&window, false), "ozone-platform"),
-            None
-        );
+        let windowed = browser_switches(&window, false);
+        assert_eq!(find(&windowed, "ozone-platform"), None);
+        assert_eq!(find(&windowed, "use-angle"), None);
     }
 
     /// The Google API variables are set to `no` by default.

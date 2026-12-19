@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run -p hermit-engine --example shot -- \
 //!     --mode headless --url https://example.com --out shot.png [--profile DIR] \
-//!     [--eval JS]... [--wait-ms N] [--frame-out frame.png] [--hold-ms N]
+//!     [--eval JS]... [--cdp METHOD=JSON]... [--wait-ms N] [--frame-out frame.png] [--hold-ms N]
 //! ```
 //!
 //! The screenshot is taken through CDP `Page.captureScreenshot` on the first
@@ -42,6 +42,8 @@ struct Args {
     profile: Option<PathBuf>,
     /// JavaScript expressions to evaluate before the screenshot.
     evals: Vec<String>,
+    /// Raw CDP commands, each `METHOD=JSON`, run in order after the evaluations.
+    cdp_calls: Vec<String>,
     /// Extra time to wait after the page reports loaded.
     wait_ms: u64,
     /// Where to write the last wire-protocol frame (offscreen mode).
@@ -70,6 +72,7 @@ fn parse_args() -> Outcome<Args> {
             "--out" => args.out = Some(PathBuf::from(value()?)),
             "--profile" => args.profile = Some(PathBuf::from(value()?)),
             "--eval" => args.evals.push(value()?),
+            "--cdp" => args.cdp_calls.push(value()?),
             "--wait-ms" => args.wait_ms = value()?.parse()?,
             "--frame-out" => args.frame_out = Some(PathBuf::from(value()?)),
             "--hold-ms" => args.hold_ms = value()?.parse()?,
@@ -281,6 +284,12 @@ fn run() -> Outcome<()> {
             json!({"expression": expression, "awaitPromise": true, "returnByValue": true}),
         )?;
         println!("{}", result["result"]["value"]);
+    }
+    for call in &args.cdp_calls {
+        let (method, params) = call.split_once('=').unwrap_or((call.as_str(), "{}"));
+        let result = cdp.call(method, serde_json::from_str(params)?)?;
+        println!("{result}");
+        std::thread::sleep(Duration::from_millis(300));
     }
     if let Some(out) = &args.out {
         let shot = cdp.call("Page.captureScreenshot", json!({"format": "png"}))?;

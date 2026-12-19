@@ -47,7 +47,10 @@ contacted `en.wikipedia.org` and four `wikimedia.org` hosts.
 | `no-pings` | No hyperlink auditing (`<a ping>`) requests. |
 
 Always passed, whatever the privacy setting: `password-store=basic`,
-`use-mock-keychain`, `no-first-run`, the Ozone platform, and
+`use-mock-keychain`, `no-first-run`, the Ozone platform,
+`optimization-guide-performance-class=8` (skips the on-device model service
+that Chromium starts three minutes after launch to probe the GPU; a local probe,
+not a network service, so `--allow-vendor-services` does not bring it back) and
 `log-net-log=FILE` when `--net-log FILE` is given (with the helper's default
 capture mode, which redacts cookies and credentials).
 

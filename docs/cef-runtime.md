@@ -117,7 +117,14 @@ If the cache directory is moved after a build, either rebuild or set
   custom `TMPDIR` must be short.
 * Window mode uses X11 (`--ozone-platform=x11`, XWayland on a Wayland session)
   when `DISPLAY` is set. Headless and offscreen mode use windowless rendering;
-  without `DISPLAY` they select Ozone's headless platform.
+  without `DISPLAY` they select Ozone's headless platform and software GL
+  (`--use-angle=swiftshader --enable-unsafe-swiftshader`; ANGLE would otherwise
+  try to open an X display and the GPU process would exit over and over, with
+  no WebGL).
+* Context menus: in headless and offscreen mode CEF has no window to show its
+  default menu in, so the client's context menu handler empties the menu
+  model. The page still receives its own `contextmenu` event. Window mode keeps
+  the native menu.
 * Popups are not opened as windows in headless and offscreen mode: a
   `window.open` / `target=_blank` navigation is loaded in the main frame.
 * Vendor background services are off by default: component updates, network

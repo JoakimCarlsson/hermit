@@ -277,3 +277,90 @@ fn stdin_eof_shuts_the_helper_down() {
     let status = child.wait().unwrap();
     assert!(status.success(), "exit status {status:?}");
 }
+
+/// Sends one CDP command on a page websocket and returns its `result`.
+///
+/// # Panics
+///
+/// Panics when the socket fails or the browser answers with an error.
+fn cdp_call(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let request = serde_json::json!({"id": id, "method": method, "params": params});
+    socket
+        .send(tungstenite::Message::text(request.to_string()))
+        .unwrap();
+    loop {
+        let tungstenite::Message::Text(text) = socket.read().unwrap() else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+        if value["id"] == id {
+            assert!(value.get("error").is_none(), "{method}: {value}");
+            return value["result"].clone();
+        }
+    }
+}
+
+/// A right click reaches the page as a `contextmenu` event while CEF logs no
+/// default-menu error, since the windowless helper has no window to show one in.
+#[test]
+fn right_click_fires_contextmenu_without_menu_errors() {
+    let profile = ScratchProfile::new("contextmenu");
+    let stderr_path = scratch_root().join(format!("engine-test-{}-menu.err", std::process::id()));
+    let mut child = Command::new(helper_binary())
+        .arg("--profile")
+        .arg(profile.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let Some(HelperMessage::Ready(ready)) = protocol::read_helper(&mut stdout).unwrap() else {
+        panic!("first message is not ready");
+    };
+    let list = cdp::http_get(ready.cdp_port, "/json/list").unwrap();
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let url = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["type"] == "page")
+        .and_then(|target| target["webSocketDebuggerUrl"].as_str())
+        .unwrap()
+        .to_string();
+    let (mut socket, _) = tungstenite::connect(url).unwrap();
+    cdp_call(
+        &mut socket,
+        1,
+        "Runtime.evaluate",
+        serde_json::json!({"expression": "window.menus = 0; document.addEventListener('contextmenu', () => window.menus++)"}),
+    );
+    for (id, kind) in [(2, "mousePressed"), (3, "mouseReleased")] {
+        cdp_call(
+            &mut socket,
+            id,
+            "Input.dispatchMouseEvent",
+            serde_json::json!({"type": kind, "x": 100, "y": 100, "button": "right", "clickCount": 1}),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let menus = cdp_call(
+        &mut socket,
+        4,
+        "Runtime.evaluate",
+        serde_json::json!({"expression": "window.menus", "returnByValue": true}),
+    );
+    assert_eq!(menus["result"]["value"], 1, "{menus}");
+    drop(socket);
+    drop(child.stdin.take());
+    while protocol::read_helper(&mut stdout).unwrap().is_some() {}
+    assert!(child.wait().unwrap().success());
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    let _ = std::fs::remove_file(&stderr_path);
+    assert!(!stderr.contains("context menu"), "{stderr}");
+}
