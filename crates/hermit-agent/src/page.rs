@@ -1,0 +1,677 @@
+//! A single tab: session, event handling, snapshots, ref resolution and the
+//! response type every action returns.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::cdp::{Cdp, Event, lock};
+use crate::diff::{self, Diff};
+use crate::error::{Error, Result};
+use crate::refs::{RefEntry, RefTable, format_ref, parse_ref};
+use crate::settle::{INSTALL_JS, SettleKind, Settled};
+use crate::snapshot::{AxTree, FrameAx, Rendered, SnapshotOptions, render};
+
+/// What to do when the page opens a JavaScript dialog.
+///
+/// Dialogs never block an action: the page's event task answers them at once
+/// and the response lists them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DialogPolicy {
+    /// Accept `alert` and `beforeunload`, dismiss `confirm` and `prompt`.
+    #[default]
+    Auto,
+    /// Accept every dialog (prompts get their default text).
+    AcceptAll,
+    /// Dismiss every dialog except `beforeunload`, which is always accepted
+    /// so navigation is never trapped.
+    DismissAll,
+}
+
+impl DialogPolicy {
+    /// Decides whether a dialog of the given type is accepted.
+    pub fn accepts(self, kind: &str) -> bool {
+        match self {
+            DialogPolicy::Auto => matches!(kind, "alert" | "beforeunload"),
+            DialogPolicy::AcceptAll => true,
+            DialogPolicy::DismissAll => kind == "beforeunload",
+        }
+    }
+}
+
+/// A JavaScript dialog the page opened and the agent layer answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Dialog {
+    /// `alert`, `confirm`, `prompt` or `beforeunload`.
+    pub kind: String,
+    /// The dialog message.
+    pub message: String,
+    /// Whether it was accepted (otherwise dismissed).
+    pub accepted: bool,
+}
+
+/// The result of an action: what happened and how the page changed.
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    /// Short description of the action, for example `clicked e5`.
+    pub message: String,
+    /// URL of the page after the action.
+    pub url: String,
+    /// Whether the URL differs from the one before the action.
+    pub url_changed: bool,
+    /// Dialogs opened since the previous action finished.
+    pub dialogs: Vec<Dialog>,
+    /// Change of the page.
+    pub diff: Diff,
+    /// Milliseconds spent waiting for the page to settle.
+    pub settle_ms: u64,
+    /// Whether settling hit its cap while the page was still mutating.
+    pub settle_capped: bool,
+}
+
+impl Outcome {
+    /// Renders the outcome as response text:
+    /// the message, an optional `url:` line, one `dialog:` line per dialog
+    /// and finally the diff (`no change`, hunks, or the full snapshot).
+    pub fn render(&self) -> String {
+        let mut out = vec![format!("ok: {}", self.message)];
+        if self.url_changed {
+            out.push(format!("url: {}", self.url));
+        }
+        for d in &self.dialogs {
+            out.push(format!(
+                "dialog: {} {:?} -> {}",
+                d.kind,
+                d.message,
+                if d.accepted { "accepted" } else { "dismissed" }
+            ));
+        }
+        out.push(self.diff.render());
+        out.join("\n")
+    }
+}
+
+/// The page state an action's diff is measured against.
+#[derive(Clone, Debug)]
+pub struct Mark {
+    /// Snapshot taken before the action, if any.
+    last: Option<Rendered>,
+}
+
+impl Mark {
+    /// A mark with no earlier snapshot: the next diff is the full snapshot.
+    pub fn empty() -> Mark {
+        Mark { last: None }
+    }
+}
+
+/// Mutable per-page bookkeeping.
+#[derive(Debug)]
+pub(crate) struct PageState {
+    /// Ref table of the page.
+    pub refs: RefTable,
+    /// Latest snapshot, the baseline of the next diff.
+    pub last: Option<Rendered>,
+    /// Options used for the latest snapshot; interactive until a caller asks
+    /// for the full tree.
+    pub view: SnapshotOptions,
+    /// Dialogs not yet reported.
+    pub dialogs: Vec<Dialog>,
+    /// Dialog policy.
+    pub policy: DialogPolicy,
+}
+
+impl Default for PageState {
+    /// Empty state with the interactive view as default.
+    fn default() -> Self {
+        Self {
+            refs: RefTable::new(),
+            last: None,
+            view: SnapshotOptions {
+                interactive: true,
+                max_depth: None,
+            },
+            dialogs: Vec::new(),
+            policy: DialogPolicy::default(),
+        }
+    }
+}
+
+/// Shared state behind a [`Page`].
+pub(crate) struct PageInner {
+    /// Browser connection.
+    pub cdp: Cdp,
+    /// Flat session id of the tab.
+    pub session: String,
+    /// Target id of the tab.
+    pub target_id: String,
+    /// Mutable state.
+    pub state: Mutex<PageState>,
+    /// Whether the main frame is currently loading.
+    pub loading: AtomicBool,
+    /// Settle wait owed by quick actions: its kind and when the action ended.
+    pub pending: Mutex<Option<(SettleKind, Instant)>>,
+}
+
+/// Handle to one tab. Cheap to clone.
+#[derive(Clone)]
+pub struct Page {
+    /// Shared state.
+    pub(crate) inner: Arc<PageInner>,
+    /// Whether actions skip snapshot and diff (see [`Page::quick`]).
+    pub(crate) quick: bool,
+}
+
+/// A frame as reported by `Page.getFrameTree`.
+struct FrameInfo {
+    /// Frame id.
+    id: String,
+    /// Loader id.
+    loader: String,
+    /// Parent frame id.
+    parent: Option<String>,
+    /// Frame URL including fragment.
+    url: String,
+}
+
+/// Flattens a `Page.getFrameTree` node depth-first, parents first.
+fn collect_frames(node: &Value, out: &mut Vec<FrameInfo>) {
+    let frame = &node["frame"];
+    let text = |k: &str| frame.get(k).and_then(Value::as_str).unwrap_or("");
+    out.push(FrameInfo {
+        id: text("id").to_string(),
+        loader: text("loaderId").to_string(),
+        parent: frame
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        url: format!("{}{}", text("url"), text("urlFragment")),
+    });
+    for child in node
+        .get("childFrames")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        collect_frames(child, out);
+    }
+}
+
+/// Extracts a readable message from `Runtime` exception details.
+fn exception_text(details: &Value) -> String {
+    details
+        .pointer("/exception/description")
+        .and_then(Value::as_str)
+        .or_else(|| details.pointer("/exception/value").and_then(Value::as_str))
+        .or_else(|| details.get("text").and_then(Value::as_str))
+        .unwrap_or("exception")
+        .to_string()
+}
+
+impl PageInner {
+    /// Reacts to one event of this page's session: answers dialogs and
+    /// tracks main-frame loading.
+    async fn on_event(&self, ev: &Event) {
+        let main_frame = ev.params["frameId"].as_str() == Some(self.target_id.as_str());
+        match ev.method.as_str() {
+            "Page.javascriptDialogOpening" => {
+                let kind = ev.params["type"].as_str().unwrap_or("alert").to_string();
+                let message = ev.params["message"].as_str().unwrap_or("").to_string();
+                let default = ev.params["defaultPrompt"].as_str().unwrap_or("");
+                let policy = lock(&self.state).policy;
+                let accepted = policy.accepts(&kind);
+                lock(&self.state).dialogs.push(Dialog {
+                    kind,
+                    message,
+                    accepted,
+                });
+                let _ = self
+                    .cdp
+                    .send(
+                        Some(&self.session),
+                        "Page.handleJavaScriptDialog",
+                        json!({"accept": accepted, "promptText": default}),
+                    )
+                    .await;
+            }
+            "Page.frameStartedLoading" if main_frame => {
+                self.loading.store(true, Ordering::SeqCst);
+            }
+            "Page.frameStoppedLoading" if main_frame => {
+                self.loading.store(false, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Page {
+    /// Attaches to a page target, enables the domains the agent needs and
+    /// installs the settle observer.
+    ///
+    /// # Errors
+    /// Fails when the target cannot be attached or the domains enabled.
+    pub(crate) async fn attach(cdp: &Cdp, target_id: &str) -> Result<Page> {
+        let attached = cdp
+            .send(
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+            )
+            .await?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| Error::Page("attach returned no session".into()))?
+            .to_string();
+        let inner = Arc::new(PageInner {
+            cdp: cdp.clone(),
+            session,
+            target_id: target_id.to_string(),
+            state: Mutex::new(PageState::default()),
+            loading: AtomicBool::new(false),
+            pending: Mutex::new(None),
+        });
+        let mut rx = cdp.subscribe();
+        let weak = Arc::downgrade(&inner);
+        let session = inner.session.clone();
+        tokio::spawn(async move {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                };
+                if ev.session_id.as_deref() != Some(session.as_str()) {
+                    continue;
+                }
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                inner.on_event(&ev).await;
+            }
+        });
+        let page = Page {
+            inner,
+            quick: false,
+        };
+        page.call("Page.enable", json!({})).await?;
+        page.call("DOM.enable", json!({})).await?;
+        page.call("Accessibility.enable", json!({})).await?;
+        page.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": true}),
+        )
+        .await?;
+        page.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": INSTALL_JS}),
+        )
+        .await?;
+        page.eval(INSTALL_JS).await?;
+        Ok(page)
+    }
+
+    /// The target id of the tab, used as its tab id.
+    pub fn id(&self) -> &str {
+        &self.inner.target_id
+    }
+
+    /// Sets how JavaScript dialogs are answered.
+    pub fn set_dialog_policy(&self, policy: DialogPolicy) {
+        lock(&self.inner.state).policy = policy;
+    }
+
+    /// Sends a command on this tab's session.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.inner
+            .cdp
+            .send(Some(&self.inner.session), method, params)
+            .await
+    }
+
+    /// Evaluates JavaScript in the page and returns its JSON value
+    /// (promises are awaited).
+    ///
+    /// # Errors
+    /// Returns [`Error::Page`] when the script throws.
+    pub async fn eval(&self, expression: &str) -> Result<Value> {
+        let r = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
+            )
+            .await?;
+        if let Some(d) = r.get("exceptionDetails") {
+            return Err(Error::Page(exception_text(d)));
+        }
+        Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Calls a JavaScript function with `this` bound to a remote object.
+    ///
+    /// # Errors
+    /// Returns [`Error::Page`] when the function throws.
+    pub(crate) async fn call_on(
+        &self,
+        object_id: &str,
+        function: &str,
+        args: Vec<Value>,
+    ) -> Result<Value> {
+        let arguments: Vec<Value> = args.into_iter().map(|v| json!({"value": v})).collect();
+        let r = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": function,
+                    "arguments": arguments,
+                    "returnByValue": true,
+                    "awaitPromise": true,
+                }),
+            )
+            .await?;
+        if let Some(d) = r.get("exceptionDetails") {
+            return Err(Error::Page(exception_text(d)));
+        }
+        Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
+    }
+
+    /// The current URL of the main frame.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub async fn url(&self) -> Result<String> {
+        self.frames()
+            .await?
+            .into_iter()
+            .next()
+            .map(|f| f.url)
+            .ok_or_else(|| Error::Page("page has no frame".into()))
+    }
+
+    /// Lists the frames of the page, main frame first.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    async fn frames(&self) -> Result<Vec<FrameInfo>> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let mut frames = Vec::new();
+        collect_frames(&tree["frameTree"], &mut frames);
+        Ok(frames)
+    }
+
+    /// Fetches the merged accessibility tree of the page and its frames.
+    ///
+    /// # Errors
+    /// Fails when the main frame's tree cannot be fetched.
+    pub(crate) async fn fetch_tree(&self) -> Result<AxTree> {
+        let frames = self.frames().await?;
+        let page_url = frames[0].url.clone();
+        let mut axes = Vec::new();
+        for (i, f) in frames.iter().enumerate() {
+            let tree = self
+                .call("Accessibility.getFullAXTree", json!({"frameId": f.id}))
+                .await;
+            let nodes = match tree {
+                Ok(t) => t["nodes"].clone(),
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => continue,
+            };
+            let owner = if f.parent.is_some() {
+                self.call("DOM.getFrameOwner", json!({"frameId": f.id}))
+                    .await
+                    .ok()
+                    .and_then(|o| o["backendNodeId"].as_i64())
+            } else {
+                None
+            };
+            axes.push(FrameAx {
+                frame_id: f.id.clone(),
+                loader_id: f.loader.clone(),
+                parent_frame: f.parent.clone(),
+                owner_backend: owner,
+                nodes,
+            });
+        }
+        Ok(AxTree::build(&axes, &page_url))
+    }
+
+    /// Takes a snapshot and makes it the baseline for the next diff.
+    ///
+    /// Refs are stable across snapshots of the same document and reset when
+    /// the main frame navigates.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub async fn snapshot(&self, opts: SnapshotOptions) -> Result<Rendered> {
+        let tree = self.fetch_tree().await?;
+        let mut state = lock(&self.inner.state);
+        state.refs.sync_main_loader(&tree.main_loader);
+        let rendered = render(&tree, &mut state.refs, opts, &tree.page_url);
+        state.last = Some(rendered.clone());
+        state.view = opts;
+        Ok(rendered)
+    }
+
+    /// Finds an element by role and name and returns its ref (`eN`).
+    ///
+    /// Without `exact` the name matches case-insensitively as a substring.
+    /// `nth` picks the n-th match (0-based). No prior snapshot is needed.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] when nothing matches.
+    pub async fn find(
+        &self,
+        role: Option<&str>,
+        name: Option<&str>,
+        exact: bool,
+        nth: usize,
+    ) -> Result<String> {
+        let tree = self.fetch_tree().await?;
+        let idx = tree.find(role, name, exact, nth).ok_or_else(|| {
+            Error::NotFound(format!(
+                "no element with role {:?} name {:?}",
+                role.unwrap_or("*"),
+                name.unwrap_or("*")
+            ))
+        })?;
+        let node = &tree.nodes[idx];
+        let mut state = lock(&self.inner.state);
+        state.refs.sync_main_loader(&tree.main_loader);
+        let n = state
+            .refs
+            .assign(tree.key(idx), &node.role, &node.name, node.ordinal);
+        Ok(format_ref(n))
+    }
+
+    /// Resolves a ref to a live remote object, recovering stale refs by
+    /// matching role, name and ordinal in a fresh tree.
+    ///
+    /// # Errors
+    /// [`Error::BadRef`] for malformed or unknown refs, [`Error::StaleRef`]
+    /// when the node is gone and no equivalent node exists.
+    pub(crate) async fn resolve(&self, reference: &str) -> Result<(u32, String)> {
+        let n = parse_ref(reference)?;
+        let entry = lock(&self.inner.state)
+            .refs
+            .entry(n)
+            .cloned()
+            .ok_or_else(|| {
+                Error::BadRef(format!("{reference} is unknown; take a snapshot first"))
+            })?;
+        if let Some(object_id) = self.live_object(entry.key.backend).await {
+            return Ok((n, object_id));
+        }
+        let tree = self.fetch_tree().await?;
+        let idx = {
+            let state = lock(&self.inner.state);
+            if state.refs.entry(n).is_none() || state.refs.is_other_document(&tree.main_loader) {
+                return Err(Error::StaleRef(format!(
+                    "{reference}: the page navigated; take a new snapshot"
+                )));
+            }
+            tree.locate(&entry.role, &entry.name, entry.ordinal)
+        };
+        let idx = idx.ok_or_else(|| {
+            Error::StaleRef(format!(
+                "{reference} ({} {:?}) is gone",
+                entry.role, entry.name
+            ))
+        })?;
+        let node = &tree.nodes[idx];
+        lock(&self.inner.state).refs.rebind(
+            n,
+            RefEntry {
+                key: tree.key(idx),
+                role: node.role.clone(),
+                name: node.name.clone(),
+                ordinal: node.ordinal,
+            },
+        );
+        self.live_object(node.backend)
+            .await
+            .map(|o| (n, o))
+            .ok_or_else(|| Error::StaleRef(format!("{reference} cannot be resolved")))
+    }
+
+    /// Resolves a backend node id to a remote object, checking it is still
+    /// attached to a document.
+    async fn live_object(&self, backend: i64) -> Option<String> {
+        if backend < 0 {
+            return None;
+        }
+        let r = self
+            .call("DOM.resolveNode", json!({"backendNodeId": backend}))
+            .await
+            .ok()?;
+        let object_id = r["object"]["objectId"].as_str()?.to_string();
+        let connected = self
+            .call_on(&object_id, "function(){return this.isConnected}", vec![])
+            .await
+            .ok()?;
+        (connected == Value::Bool(true)).then_some(object_id)
+    }
+
+    /// Whether the node behind `reference` still exists, without trying to
+    /// recover it.
+    pub(crate) async fn ref_is_live(&self, reference: &str) -> bool {
+        let Ok(n) = parse_ref(reference) else {
+            return false;
+        };
+        let backend = lock(&self.inner.state).refs.entry(n).map(|e| e.key.backend);
+        match backend {
+            Some(b) => self.live_object(b).await.is_some(),
+            None => false,
+        }
+    }
+
+    /// Captures the page state a later diff is measured against.
+    pub fn mark(&self) -> Mark {
+        Mark {
+            last: lock(&self.inner.state).last.clone(),
+        }
+    }
+
+    /// Settles the page (unless `kind` is `None`), snapshots it and diffs
+    /// against `mark`.
+    ///
+    /// On a [`Page::quick`] handle nothing is snapshotted: the settle is
+    /// deferred to the next read or [`Page::flush_settle`] and the outcome
+    /// carries only the message.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub async fn finish(
+        &self,
+        mark: &Mark,
+        message: String,
+        target: Option<u32>,
+        kind: Option<SettleKind>,
+    ) -> Result<Outcome> {
+        if self.quick {
+            if let Some(k) = kind {
+                self.defer_settle(k);
+            }
+            return Ok(Outcome {
+                message,
+                url: String::new(),
+                url_changed: false,
+                dialogs: Vec::new(),
+                diff: Diff::Unchanged,
+                settle_ms: 0,
+                settle_capped: false,
+            });
+        }
+        lock(&self.inner.pending).take();
+        let settled = match kind {
+            Some(k) => self.settle(k).await,
+            None => Settled {
+                waited_ms: 0,
+                capped: false,
+            },
+        };
+        let opts = match &mark.last {
+            Some(l) => l.opts,
+            None => lock(&self.inner.state).view,
+        };
+        let new = self.snapshot(opts).await?;
+        let (diff, url_changed) = match &mark.last {
+            None => (Diff::Full(new.text()), true),
+            Some(old) => (diff::compute(old, &new, target), old.url != new.url),
+        };
+        let dialogs = std::mem::take(&mut lock(&self.inner.state).dialogs);
+        Ok(Outcome {
+            message,
+            url: new.url,
+            url_changed,
+            dialogs,
+            diff,
+            settle_ms: settled.waited_ms,
+            settle_capped: settled.capped,
+        })
+    }
+
+    /// A handle to the same tab whose actions skip the snapshot and diff and
+    /// defer their settle wait (used inside the `run` sandbox).
+    ///
+    /// The deferred settle runs before the next read (`snapshot`, `find`,
+    /// `text`, `eval`) or at [`Page::flush_settle`]; it ends 100 ms after the
+    /// later of the last DOM mutation and the end of the last action.
+    pub fn quick(&self) -> Page {
+        Page {
+            inner: self.inner.clone(),
+            quick: true,
+        }
+    }
+
+    /// Records that a settle wait is owed, to be paid by the next read.
+    pub(crate) fn defer_settle(&self, kind: SettleKind) {
+        let mut pending = lock(&self.inner.pending);
+        let kind = match *pending {
+            Some((SettleKind::Navigation, _)) => SettleKind::Navigation,
+            _ => kind,
+        };
+        *pending = Some((kind, Instant::now()));
+    }
+
+    /// Whether a deferred settle wait is owed.
+    pub fn settle_pending(&self) -> bool {
+        lock(&self.inner.pending).is_some()
+    }
+
+    /// Pays a deferred settle wait, if any.
+    pub async fn flush_settle(&self) {
+        let owed = lock(&self.inner.pending).take();
+        if let Some((kind, at)) = owed {
+            self.settle_since(kind, at.elapsed().as_millis() as u64)
+                .await;
+        }
+    }
+}

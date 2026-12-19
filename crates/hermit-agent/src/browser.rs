@@ -1,0 +1,282 @@
+//! The browser: tab bookkeeping on top of one CDP connection.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::cdp::{Cdp, lock};
+use crate::error::{Error, Result};
+use crate::page::{Outcome, Page};
+
+/// Summary of one open tab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TabInfo {
+    /// Tab id (the CDP target id).
+    pub id: String,
+    /// Page title.
+    pub title: String,
+    /// Current URL.
+    pub url: String,
+    /// Whether this is the tab tools act on by default.
+    pub active: bool,
+}
+
+/// Tab bookkeeping.
+#[derive(Default)]
+struct BrowserState {
+    /// Attached pages by target id.
+    pages: HashMap<String, Page>,
+    /// Target id of the active tab.
+    active: Option<String>,
+}
+
+/// A connection to one browser, reachable at any CDP endpoint.
+#[derive(Clone)]
+pub struct Browser {
+    /// The browser websocket.
+    cdp: Cdp,
+    /// Tabs.
+    state: Arc<Mutex<BrowserState>>,
+}
+
+impl Browser {
+    /// Connects to a CDP endpoint: `http://127.0.0.1:PORT` (resolved through
+    /// `/json/version`), `host:port`, or a `ws://` URL.
+    ///
+    /// The first existing tab becomes active; a blank tab is created when
+    /// the browser has none.
+    ///
+    /// # Errors
+    /// Fails when the endpoint is unreachable or the handshake fails.
+    pub async fn connect(endpoint: &str) -> Result<Browser> {
+        let cdp = Cdp::connect(endpoint).await?;
+        let browser = Browser {
+            cdp,
+            state: Arc::new(Mutex::new(BrowserState::default())),
+        };
+        let targets = browser.page_targets().await?;
+        let first = match targets.first() {
+            Some(t) => t["targetId"].as_str().unwrap_or_default().to_string(),
+            None => browser.create_target().await?,
+        };
+        browser.page(Some(&first)).await?;
+        lock(&browser.state).active = Some(first);
+        Ok(browser)
+    }
+
+    /// Lists the browser's page targets.
+    async fn page_targets(&self) -> Result<Vec<Value>> {
+        let r = self.cdp.send(None, "Target.getTargets", json!({})).await?;
+        Ok(r["targetInfos"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|t| {
+                        t["type"] == "page"
+                            && !t["url"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .starts_with("devtools://")
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Creates a blank page target and returns its id.
+    async fn create_target(&self) -> Result<String> {
+        let r = self
+            .cdp
+            .send(None, "Target.createTarget", json!({"url": "about:blank"}))
+            .await?;
+        r["targetId"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| Error::Page("createTarget returned no target".into()))
+    }
+
+    /// Resolves a tab id (exact or unique prefix) among the live targets.
+    async fn resolve_id(&self, id: &str) -> Result<String> {
+        let targets = self.page_targets().await?;
+        let ids: Vec<&str> = targets
+            .iter()
+            .filter_map(|t| t["targetId"].as_str())
+            .collect();
+        if let Some(exact) = ids.iter().find(|t| **t == id) {
+            return Ok((*exact).to_string());
+        }
+        let matches: Vec<&&str> = ids.iter().filter(|t| t.starts_with(id)).collect();
+        match matches.as_slice() {
+            [one] => Ok((**one).to_string()),
+            [] => Err(Error::NotFound(format!("tab {id}"))),
+            _ => Err(Error::InvalidArgument(format!("tab id {id} is ambiguous"))),
+        }
+    }
+
+    /// Returns the page of tab `id`, or of the active tab when `None`,
+    /// attaching to it on first use.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] for an unknown tab.
+    pub async fn page(&self, id: Option<&str>) -> Result<Page> {
+        let wanted = match id {
+            Some(id) => {
+                let known = lock(&self.state).pages.contains_key(id);
+                if known {
+                    id.to_string()
+                } else {
+                    self.resolve_id(id).await?
+                }
+            }
+            None => match lock(&self.state).active.clone() {
+                Some(a) => a,
+                None => return Err(Error::NotFound("no active tab".into())),
+            },
+        };
+        if let Some(p) = lock(&self.state).pages.get(&wanted) {
+            return Ok(p.clone());
+        }
+        let page = Page::attach(&self.cdp, &wanted).await?;
+        lock(&self.state).pages.insert(wanted.clone(), page.clone());
+        Ok(page)
+    }
+
+    /// The active tab.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] when no tab is open.
+    pub async fn active(&self) -> Result<Page> {
+        match self.page(None).await {
+            Ok(p) => Ok(p),
+            Err(_) => {
+                let targets = self.page_targets().await?;
+                let id = match targets.first() {
+                    Some(t) => t["targetId"].as_str().unwrap_or_default().to_string(),
+                    None => self.create_target().await?,
+                };
+                let page = self.page(Some(&id)).await?;
+                lock(&self.state).active = Some(id);
+                Ok(page)
+            }
+        }
+    }
+
+    /// Lists the open tabs.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub async fn tabs(&self) -> Result<Vec<TabInfo>> {
+        let targets = self.page_targets().await?;
+        let mut state = lock(&self.state);
+        let live: Vec<String> = targets
+            .iter()
+            .filter_map(|t| t["targetId"].as_str().map(str::to_string))
+            .collect();
+        state.pages.retain(|id, _| live.contains(id));
+        if state
+            .active
+            .as_ref()
+            .is_none_or(|a| !state.pages.contains_key(a) && !live.contains(a))
+        {
+            state.active = live.first().cloned();
+        }
+        let active = state.active.clone();
+        Ok(targets
+            .iter()
+            .map(|t| {
+                let id = t["targetId"].as_str().unwrap_or_default().to_string();
+                TabInfo {
+                    active: active.as_deref() == Some(id.as_str()),
+                    title: t["title"].as_str().unwrap_or_default().to_string(),
+                    url: t["url"].as_str().unwrap_or_default().to_string(),
+                    id,
+                }
+            })
+            .collect())
+    }
+
+    /// Creates a blank tab and makes it active.
+    async fn new_active_tab(&self) -> Result<Page> {
+        let id = self.create_target().await?;
+        let page = self.page(Some(&id)).await?;
+        lock(&self.state).active = Some(id.clone());
+        let _ = self
+            .cdp
+            .send(None, "Target.activateTarget", json!({"targetId": id}))
+            .await;
+        Ok(page)
+    }
+
+    /// Opens a new tab at `url`, makes it active and returns it with the
+    /// outcome of its first navigation.
+    ///
+    /// # Errors
+    /// Fails when the tab cannot be created or the navigation fails.
+    pub async fn open(&self, url: &str) -> Result<(Page, Outcome)> {
+        let page = self.new_active_tab().await?;
+        let target = if url.is_empty() { "about:blank" } else { url };
+        let outcome = page.navigate(target).await?;
+        Ok((page, outcome))
+    }
+
+    /// Like [`Browser::open`] but without snapshot or diff: the settle wait
+    /// is deferred (see [`Page::quick`]). Used by the `run` sandbox.
+    ///
+    /// # Errors
+    /// Fails when the tab cannot be created or the navigation fails.
+    pub async fn open_quick(&self, url: &str) -> Result<Page> {
+        let page = self.new_active_tab().await?;
+        let target = if url.is_empty() { "about:blank" } else { url };
+        page.quick().navigate(target).await?;
+        Ok(page)
+    }
+
+    /// Makes tab `id` the active tab.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] for an unknown tab.
+    pub async fn select(&self, id: &str) -> Result<Page> {
+        let page = self.page(Some(id)).await?;
+        lock(&self.state).active = Some(page.id().to_string());
+        let _ = self
+            .cdp
+            .send(
+                None,
+                "Target.activateTarget",
+                json!({"targetId": page.id()}),
+            )
+            .await;
+        Ok(page)
+    }
+
+    /// Closes tab `id`; when it was active the first remaining tab becomes
+    /// active.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] for an unknown tab.
+    pub async fn close(&self, id: &str) -> Result<()> {
+        let target = self.resolve_id(id).await?;
+        self.cdp
+            .send(None, "Target.closeTarget", json!({"targetId": target}))
+            .await?;
+        {
+            let mut state = lock(&self.state);
+            state.pages.remove(&target);
+            if state.active.as_deref() == Some(target.as_str()) {
+                state.active = None;
+            }
+        }
+        let remaining = self.page_targets().await?;
+        let mut state = lock(&self.state);
+        if state.active.is_none() {
+            state.active = remaining
+                .iter()
+                .find(|t| t["targetId"].as_str() != Some(target.as_str()))
+                .and_then(|t| t["targetId"].as_str().map(str::to_string));
+        }
+        Ok(())
+    }
+}
