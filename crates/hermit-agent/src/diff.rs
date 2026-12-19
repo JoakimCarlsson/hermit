@@ -1,0 +1,309 @@
+//! Snapshot diffs: unified-diff-like hunks with three lines of context.
+
+use crate::snapshot::Rendered;
+
+/// Lines of context around each change.
+pub const CONTEXT: usize = 3;
+
+/// Largest middle section (product of lengths) diffed exactly.
+const MAX_EXACT_CELLS: usize = 16_000_000;
+
+/// Result of comparing the page before and after an action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Diff {
+    /// The layout signature did not change.
+    Unchanged,
+    /// The layout changed; the hunks of changed lines.
+    Hunks(String),
+    /// The URL changed; the whole new snapshot.
+    Full(String),
+}
+
+impl Diff {
+    /// Renders the diff for a response: `no change`, hunks, or the full
+    /// snapshot under a `snapshot:` header.
+    pub fn render(&self) -> String {
+        match self {
+            Diff::Unchanged => "no change".to_string(),
+            Diff::Hunks(h) => format!("diff:\n{h}"),
+            Diff::Full(s) => format!("snapshot:\n{s}"),
+        }
+    }
+}
+
+/// One step of an edit script.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    /// Line present on both sides.
+    Eq,
+    /// Line only in the old text.
+    Del,
+    /// Line only in the new text.
+    Ins,
+}
+
+/// Computes an edit script turning `old` into `new`.
+///
+/// Returns each step with the line it concerns (old line for `Eq`/`Del`,
+/// new line for `Ins`).
+fn edit_script<'a>(old: &'a [String], new: &'a [String]) -> Vec<(Op, &'a str)> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let max_suffix = old.len().min(new.len()) - prefix;
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let a = &old[prefix..old.len() - suffix];
+    let b = &new[prefix..new.len() - suffix];
+    let mut ops: Vec<(Op, &str)> = old[..prefix].iter().map(|l| (Op::Eq, l.as_str())).collect();
+    if a.len().saturating_mul(b.len()) > MAX_EXACT_CELLS {
+        ops.extend(a.iter().map(|l| (Op::Del, l.as_str())));
+        ops.extend(b.iter().map(|l| (Op::Ins, l.as_str())));
+    } else {
+        let w = b.len() + 1;
+        let mut lcs = vec![0u32; (a.len() + 1) * w];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i * w + j] = if a[i] == b[j] {
+                    lcs[(i + 1) * w + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                ops.push((Op::Eq, a[i].as_str()));
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
+                ops.push((Op::Del, a[i].as_str()));
+                i += 1;
+            } else {
+                ops.push((Op::Ins, b[j].as_str()));
+                j += 1;
+            }
+        }
+        ops.extend(a[i..].iter().map(|l| (Op::Del, l.as_str())));
+        ops.extend(b[j..].iter().map(|l| (Op::Ins, l.as_str())));
+    }
+    ops.extend(
+        old[old.len() - suffix..]
+            .iter()
+            .map(|l| (Op::Eq, l.as_str())),
+    );
+    ops
+}
+
+/// Renders the changes between two line lists as hunks with `context` lines
+/// of context. Returns an empty string when the lists are equal.
+pub fn hunks(old: &[String], new: &[String], context: usize) -> String {
+    let ops = edit_script(old, new);
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, (op, _))| *op != Op::Eq)
+        .map(|(i, _)| i)
+        .collect();
+    if changed.is_empty() {
+        return String::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &c in &changed {
+        let start = c.saturating_sub(context);
+        let end = (c + context + 1).min(ops.len());
+        match ranges.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => ranges.push((start, end)),
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (start, end) in ranges {
+        let before = &ops[..start];
+        let old_start = before.iter().filter(|(o, _)| *o != Op::Ins).count() + 1;
+        let new_start = before.iter().filter(|(o, _)| *o != Op::Del).count() + 1;
+        let body = &ops[start..end];
+        let old_len = body.iter().filter(|(o, _)| *o != Op::Ins).count();
+        let new_len = body.iter().filter(|(o, _)| *o != Op::Del).count();
+        out.push(format!(
+            "@@ -{old_start},{old_len} +{new_start},{new_len} @@"
+        ));
+        for (op, line) in body {
+            let prefix = match op {
+                Op::Eq => ' ',
+                Op::Del => '-',
+                Op::Ins => '+',
+            };
+            out.push(format!("{prefix}{line}"));
+        }
+    }
+    out.join("\n")
+}
+
+/// Compares two snapshots of the same page.
+///
+/// The rule, in order:
+/// 1. different URL: [`Diff::Full`] with the whole new snapshot;
+/// 2. different layout signature (sequence of ref, role, frame, depth):
+///    [`Diff::Hunks`] of all changed lines;
+/// 3. same signature: only the line of `target` (the control the action
+///    addressed) may be reported, when its text (value, checked state, name)
+///    changed; anything else, such as a ticking clock, is [`Diff::Unchanged`].
+pub fn compute(old: &Rendered, new: &Rendered, target: Option<u32>) -> Diff {
+    if old.url != new.url {
+        return Diff::Full(new.text());
+    }
+    let old_lines: Vec<String> = old.lines.iter().map(|l| l.text.clone()).collect();
+    if old.signature() != new.signature() {
+        let h = hunks(
+            &old_lines,
+            &new.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>(),
+            CONTEXT,
+        );
+        return if h.is_empty() {
+            Diff::Unchanged
+        } else {
+            Diff::Hunks(h)
+        };
+    }
+    let Some(target) = target else {
+        return Diff::Unchanged;
+    };
+    let merged: Vec<String> = old
+        .lines
+        .iter()
+        .zip(&new.lines)
+        .map(|(o, n)| {
+            if o.ref_id == target {
+                n.text.clone()
+            } else {
+                o.text.clone()
+            }
+        })
+        .collect();
+    let h = hunks(&old_lines, &merged, CONTEXT);
+    if h.is_empty() {
+        Diff::Unchanged
+    } else {
+        Diff::Hunks(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{Line, SnapshotOptions};
+
+    /// Splits text into owned lines.
+    fn lines(s: &str) -> Vec<String> {
+        s.lines().map(str::to_string).collect()
+    }
+
+    /// Builds a rendered snapshot from `(ref, role, text)` triples.
+    fn rendered(url: &str, items: &[(u32, &str, &str)]) -> Rendered {
+        Rendered {
+            lines: items
+                .iter()
+                .map(|(r, role, text)| Line {
+                    depth: 0,
+                    ref_id: *r,
+                    role: role.to_string(),
+                    frame: "f".into(),
+                    text: text.to_string(),
+                })
+                .collect(),
+            url: url.into(),
+            opts: SnapshotOptions::default(),
+        }
+    }
+
+    /// An insertion shows three lines of context on each side.
+    #[test]
+    fn context_of_three() {
+        let old = lines("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+        let new = lines("1\n2\n3\n4\n5\nX\n6\n7\n8\n9\n10");
+        let out = hunks(&old, &new, 3);
+        assert_eq!(out, "@@ -3,6 +3,7 @@\n 3\n 4\n 5\n+X\n 6\n 7\n 8");
+    }
+
+    /// Far apart changes make separate hunks.
+    #[test]
+    fn separate_hunks() {
+        let old: Vec<String> = (0..30).map(|i| i.to_string()).collect();
+        let mut new = old.clone();
+        new[2] = "a".into();
+        new[25] = "b".into();
+        let out = hunks(&old, &new, 3);
+        assert_eq!(out.matches("@@ ").count(), 2);
+    }
+
+    /// Equal inputs produce nothing.
+    #[test]
+    fn equal_is_empty() {
+        let a = lines("a\nb");
+        assert!(hunks(&a, &a, 3).is_empty());
+    }
+
+    /// A different URL yields the full snapshot.
+    #[test]
+    fn url_change_is_full() {
+        let a = rendered("u1", &[(1, "button", "- button [ref=e1]")]);
+        let b = rendered("u2", &[(1, "button", "- button [ref=e1]")]);
+        assert!(matches!(compute(&a, &b, None), Diff::Full(_)));
+    }
+
+    /// Text-only changes are not a layout change.
+    #[test]
+    fn text_change_is_unchanged() {
+        let a = rendered("u", &[(1, "text", "- text \"12:00:01\" [ref=e1]")]);
+        let b = rendered("u", &[(1, "text", "- text \"12:00:02\" [ref=e1]")]);
+        assert_eq!(compute(&a, &b, None), Diff::Unchanged);
+    }
+
+    /// The targeted control's value change is reported, others are not.
+    #[test]
+    fn target_value_change_reported() {
+        let a = rendered(
+            "u",
+            &[
+                (1, "textbox", "- textbox [ref=e1] [value=\"a\"]"),
+                (2, "text", "- text \"t1\" [ref=e2]"),
+            ],
+        );
+        let b = rendered(
+            "u",
+            &[
+                (1, "textbox", "- textbox [ref=e1] [value=\"ab\"]"),
+                (2, "text", "- text \"t2\" [ref=e2]"),
+            ],
+        );
+        match compute(&a, &b, Some(1)) {
+            Diff::Hunks(h) => {
+                assert!(h.contains("+- textbox [ref=e1] [value=\"ab\"]"));
+                assert!(!h.contains("t2"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A structural change reports hunks.
+    #[test]
+    fn structure_change_reports() {
+        let a = rendered("u", &[(1, "button", "- button [ref=e1]")]);
+        let b = rendered(
+            "u",
+            &[
+                (1, "button", "- button [ref=e1]"),
+                (2, "text", "- text \"new\" [ref=e2]"),
+            ],
+        );
+        match compute(&a, &b, None) {
+            Diff::Hunks(h) => assert!(h.contains("+- text \"new\" [ref=e2]")),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
