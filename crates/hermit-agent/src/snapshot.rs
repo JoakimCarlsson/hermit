@@ -8,6 +8,12 @@ use crate::refs::{NodeKey, RefTable, format_ref};
 /// Maximum characters of an accessible name shown in a line.
 const MAX_NAME_CHARS: usize = 200;
 
+/// Longest link target shown after ` -> `, in characters.
+const MAX_TARGET_CHARS: usize = 80;
+
+/// Role of elements that react to clicks but have no role of their own.
+pub const CLICKABLE_ROLE: &str = "clickable";
+
 /// Roles kept in interactive mode besides headings.
 const INTERACTIVE_ROLES: &[&str] = &[
     "button",
@@ -38,6 +44,7 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "alert",
     "alertdialog",
     "status",
+    "clickable",
 ];
 
 /// Roles that never produce a line; their children are re-parented.
@@ -369,6 +376,39 @@ impl AxTree {
         self.order = order;
     }
 
+    /// Turns the main-frame nodes behind `items` (backend node id and label)
+    /// into `clickable` nodes named by the label, unless they already are
+    /// controls, headings or live regions.
+    pub fn mark_clickable(&mut self, items: &[(i64, String)]) {
+        let Some(main) = self.roots.first().map(|&r| self.nodes[r].frame.clone()) else {
+            return;
+        };
+        let by_backend: std::collections::HashMap<i64, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.frame == main && n.backend >= 0)
+            .map(|(i, n)| (n.backend, i))
+            .collect();
+        let mut changed = false;
+        for (backend, label) in items {
+            let Some(&i) = by_backend.get(backend) else {
+                continue;
+            };
+            let node = &mut self.nodes[i];
+            if INTERACTIVE_ROLES.contains(&node.role.to_lowercase().as_str()) {
+                continue;
+            }
+            node.role = CLICKABLE_ROLE.to_string();
+            node.name = label.clone();
+            node.ignored = false;
+            changed = true;
+        }
+        if changed {
+            self.index();
+        }
+    }
+
     /// Identity of a node for the ref table.
     pub fn key(&self, idx: usize) -> NodeKey {
         let n = &self.nodes[idx];
@@ -460,8 +500,15 @@ fn origin_of(url: &str) -> Option<String> {
     Some(format!("{scheme}://{}", rest[..end].to_lowercase()))
 }
 
-/// Formats a link target: same-origin links become paths, others stay full.
+/// Formats a link target: a link to the page itself with a fragment becomes
+/// that fragment (`#top`), other same-origin links become paths, others stay
+/// full.
 pub fn link_target(href: &str, page_url: &str) -> String {
+    if let Some((base, fragment)) = href.split_once('#')
+        && base == page_url.split('#').next().unwrap_or(page_url)
+    {
+        return format!("#{fragment}");
+    }
     match (origin_of(href), origin_of(page_url)) {
         (Some(a), Some(b)) if a == b => {
             let rest = &href[a.len()..];
@@ -474,6 +521,89 @@ pub fn link_target(href: &str, page_url: &str) -> String {
             }
         }
         _ => href.to_string(),
+    }
+}
+
+/// Decodes `%XX` escapes of a URL part (invalid sequences stay as they are).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Lower-cases `s` and keeps letters and digits only.
+fn squash_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether a link's target is implied by its name: the last path segment,
+/// a query value or the fragment spells the name, ignoring case,
+/// punctuation and a trailing `(qualifier)`, or the name is the URL itself.
+fn target_adds_nothing(target: &str, name: &str) -> bool {
+    let wanted = squash_key(name);
+    if wanted.chars().count() < 2 {
+        return false;
+    }
+    let spells = |part: &str| {
+        let spelled = percent_decode(part).replace(['_', '-', '+'], " ");
+        let bare = spelled.split(" (").next().unwrap_or(&spelled);
+        wanted == squash_key(bare) || wanted == squash_key(&spelled)
+    };
+    let url = target.split_once("://").map_or(target, |(_, rest)| rest);
+    if wanted == squash_key(url) {
+        return true;
+    }
+    if let Some(fragment) = target.strip_prefix('#') {
+        return spells(fragment);
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q.split('#').next().unwrap_or(q)),
+        None => (target.split('#').next().unwrap_or(target), ""),
+    };
+    let segment = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    spells(segment)
+        || query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(_, value)| spells(value))
+}
+
+/// The target to print after a link, or `None` when it adds nothing: empty,
+/// `#`, a `javascript:` URL, implied by the name, or a same-page `#fragment`
+/// on a named link. Longer than [`MAX_TARGET_CHARS`] characters it is cut
+/// with `…`.
+fn shown_target(target: &str, name: &str) -> Option<String> {
+    if target.is_empty()
+        || target == "#"
+        || target.to_ascii_lowercase().starts_with("javascript:")
+        || (target.starts_with('#') && !name.trim().is_empty())
+        || target_adds_nothing(target, name)
+    {
+        return None;
+    }
+    match target.char_indices().nth(MAX_TARGET_CHARS) {
+        Some((i, _)) => Some(format!("{}…", &target[..i])),
+        None => Some(target.to_string()),
     }
 }
 
@@ -512,21 +642,14 @@ fn keeps(node: &AxNode, opts: SnapshotOptions, parent_name: &str) -> bool {
     }
 }
 
-/// Builds the text of one snapshot line.
-fn line_text(
-    node: &AxNode,
-    name: &str,
-    depth: usize,
-    ref_id: u32,
-    opts: SnapshotOptions,
-    url: &str,
-) -> String {
+/// Builds the text of one snapshot line; `link` is the target shown after
+/// ` -> `, and a `ref_id` of 0 prints no ref.
+fn line_text(node: &AxNode, name: &str, depth: usize, ref_id: u32, link: Option<&str>) -> String {
     let mut s = format!("{}- {}", "  ".repeat(depth), display_role(&node.role));
     if !name.is_empty() {
         s.push_str(&format!(" \"{}\"", escape_name(name)));
     }
-    let announces = opts.interactive && LIVE_ROLES.contains(&node.role.as_str());
-    if !announces {
+    if ref_id != 0 {
         s.push_str(&format!(" [ref={}]", format_ref(ref_id)));
     }
     for (k, v) in &node.props {
@@ -538,21 +661,28 @@ fn line_text(
     if let Some(v) = &node.value {
         s.push_str(&format!(" [value=\"{}\"]", escape_name(v)));
     }
-    if opts.interactive
-        && let Some(h) = &node.href
-        && node.role == "link"
-    {
-        s.push_str(&format!(" -> {}", link_target(h, url)));
+    if let Some(l) = link {
+        s.push_str(&format!(" -> {l}"));
     }
     s
+}
+
+/// The full target of a link node in interactive mode, as
+/// [`link_target`] formats it.
+fn link_of(node: &AxNode, opts: SnapshotOptions, page_url: &str) -> Option<String> {
+    if !opts.interactive || node.role != "link" {
+        return None;
+    }
+    node.href.as_deref().map(|h| link_target(h, page_url))
 }
 
 /// Renders the tree into snapshot lines, assigning refs from `refs`.
 ///
 /// Full mode keeps every non-ignored node except layout-only wrappers;
-/// interactive mode keeps controls and headings only and appends link
-/// targets. Children of dropped nodes are re-parented to the nearest kept
-/// ancestor.
+/// interactive mode keeps controls, clickable elements and headings, mints
+/// refs for those only (live regions carry none) and appends link targets
+/// unless they add nothing. Children of dropped nodes are re-parented to the
+/// nearest kept ancestor.
 pub fn render(
     tree: &AxTree,
     refs: &mut RefTable,
@@ -571,6 +701,8 @@ pub fn render(
         .map(|&r| (r, 0, String::new()))
         .collect();
     let mut seen = vec![false; tree.nodes.len()];
+    let mut previous_link: Option<String> = None;
+    let mut after_link = false;
     while let Some((idx, depth, parent_name)) = stack.pop() {
         if std::mem::replace(&mut seen[idx], true) {
             continue;
@@ -583,22 +715,40 @@ pub fn render(
             if opts.max_depth.is_some_and(|m| depth > m) {
                 continue;
             }
-            let ref_id = refs.assign(tree.key(idx), &node.role, &node.name, node.ordinal);
-            let shown = if opts.interactive
-                && node.name.is_empty()
-                && LIVE_ROLES.contains(&node.role.as_str())
-            {
+            let target = link_of(node, opts, page_url);
+            let repeats = target.is_some() && target == previous_link;
+            if repeats && after_link && node.name.trim().is_empty() {
+                for &c in node.children.iter().rev() {
+                    stack.push((c, depth, parent_name.clone()));
+                }
+                continue;
+            }
+            let announces = opts.interactive && LIVE_ROLES.contains(&node.role.as_str());
+            let ref_id = if announces {
+                0
+            } else {
+                refs.assign(tree.key(idx), &node.role, &node.name, node.ordinal)
+            };
+            let shown = if announces && node.name.is_empty() {
                 tree.descendant_text(idx)
             } else {
                 node.name.clone()
+            };
+            let link = match &target {
+                Some(t) if !repeats => shown_target(t, &node.name),
+                _ => None,
             };
             out.lines.push(Line {
                 depth,
                 ref_id,
                 role: display_role(&node.role),
                 frame: node.frame.clone(),
-                text: line_text(node, &shown, depth, ref_id, opts, page_url),
+                text: line_text(node, &shown, depth, ref_id, link.as_deref()),
             });
+            after_link = target.is_some();
+            if target.is_some() {
+                previous_link = target;
+            }
             for &c in node.children.iter().rev() {
                 stack.push((c, depth + 1, node.name.clone()));
             }
@@ -708,7 +858,7 @@ mod tests {
         );
         let expected = [
             "- heading \"Hello\" [ref=e1]",
-            "- link \"Docs\" [ref=e2] -> /docs",
+            "- link \"Docs\" [ref=e2]",
             "- link \"Ext\" [ref=e3] -> https://other.example/x",
             "- button \"Go\" [ref=e4] [disabled=true]",
         ]
@@ -766,5 +916,117 @@ mod tests {
     fn name_escaping() {
         assert_eq!(escape_name("a \"b\"\n c"), "a \\\"b\\\" c");
         assert!(escape_name(&"x".repeat(500)).ends_with('…'));
+    }
+
+    /// Targets that add nothing are not printed: empty, `#`, scripts,
+    /// same-page anchors of named links, and URLs that spell the name.
+    #[test]
+    fn useless_targets_are_dropped() {
+        assert_eq!(link_target("http://h/x#top", "http://h/x"), "#top");
+        assert_eq!(shown_target("#", "Top"), None);
+        assert_eq!(shown_target("", "Top"), None);
+        assert_eq!(shown_target("JavaScript:void(0)", "Run"), None);
+        assert_eq!(shown_target("#cite_note-3", "[3]"), None);
+        assert_eq!(
+            shown_target("#cite_note-3", ""),
+            Some("#cite_note-3".into())
+        );
+        assert_eq!(shown_target("/wiki/Memory_safety", "memory safety"), None);
+        assert_eq!(
+            shown_target("/wiki/Concurrency_(computer_science)", "Concurrency"),
+            None
+        );
+        assert_eq!(shown_target("/wiki/Caf%C3%A9", "Café"), None);
+        assert_eq!(shown_target("/user?id=grej", "grej"), None);
+        assert_eq!(
+            shown_target("/from?site=github.com/the-shop", "github.com/the-shop"),
+            None
+        );
+        assert_eq!(shown_target("https://example.org/a", "example.org/a"), None);
+        assert_eq!(
+            shown_target("/wiki/Special:Search", "Search"),
+            Some("/wiki/Special:Search".into())
+        );
+        assert_eq!(shown_target("/x", "a"), Some("/x".into()));
+    }
+
+    /// Long targets are cut at 80 characters.
+    #[test]
+    fn long_targets_are_cut() {
+        let long = format!("/{}", "p".repeat(200));
+        let shown = shown_target(&long, "link").unwrap();
+        assert_eq!(shown.chars().count(), MAX_TARGET_CHARS + 1);
+        assert!(shown.ends_with('…'));
+    }
+
+    /// A tree with clickable marks: matching nodes with roles that are not
+    /// controls become `clickable` and take the label as name.
+    #[test]
+    fn clickable_marking() {
+        let mut raw = vec![
+            node("1", None, "RootWebArea", "T", &["2", "3", "4"]),
+            node("2", Some("1"), "generic", "", &[]),
+            node("3", Some("1"), "button", "Real", &[]),
+            node("4", Some("1"), "generic", "", &[]),
+        ];
+        for (i, n) in raw.iter_mut().enumerate() {
+            n["backendDOMNodeId"] = json!(100 + i as i64);
+        }
+        let mut tree = AxTree::build(
+            &[FrameAx {
+                frame_id: "F".into(),
+                loader_id: "L".into(),
+                parent_frame: None,
+                owner_backend: None,
+                nodes: json!(raw),
+            }],
+            "http://h/",
+        );
+        tree.mark_clickable(&[
+            (101, "Buy".into()),
+            (102, "Ignored".into()),
+            (999, "Gone".into()),
+        ]);
+        let mut refs = RefTable::new();
+        refs.sync_main_loader("L");
+        let opts = SnapshotOptions {
+            interactive: true,
+            max_depth: None,
+        };
+        let text = render(&tree, &mut refs, opts, "http://h/").text();
+        assert_eq!(
+            text,
+            "- clickable \"Buy\" [ref=e1]\n- button \"Real\" [ref=e2]"
+        );
+        assert_eq!(tree.find(Some("clickable"), Some("buy"), false, 0), Some(1));
+    }
+
+    /// Interactive snapshots mint no ref for live regions.
+    #[test]
+    fn live_regions_have_no_ref() {
+        let nodes = json!([
+            node("1", None, "RootWebArea", "T", &["2", "3"]),
+            node("2", Some("1"), "alert", "Oops", &[]),
+            node("3", Some("1"), "button", "Go", &[]),
+        ]);
+        let tree = AxTree::build(
+            &[FrameAx {
+                frame_id: "F".into(),
+                loader_id: "L".into(),
+                parent_frame: None,
+                owner_backend: None,
+                nodes,
+            }],
+            "http://h/",
+        );
+        let mut refs = RefTable::new();
+        refs.sync_main_loader("L");
+        let opts = SnapshotOptions {
+            interactive: true,
+            max_depth: None,
+        };
+        let out = render(&tree, &mut refs, opts, "http://h/");
+        assert_eq!(out.text(), "- alert \"Oops\"\n- button \"Go\" [ref=e1]");
+        assert_eq!(out.lines[0].ref_id, 0);
     }
 }

@@ -9,6 +9,7 @@
 pub mod actions;
 pub mod browser;
 pub mod cdp;
+mod clickable;
 pub mod content;
 pub mod diff;
 pub mod downloads;

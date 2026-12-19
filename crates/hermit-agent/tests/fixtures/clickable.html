@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Clickable</title>
+<style>
+.pointer { cursor: pointer; }
+.card { cursor: pointer; border: 1px solid #888; padding: 8px; margin: 8px; }
+</style></head>
+<body>
+<h1>Clickable</h1>
+<div id="card" class="card">Buy now <span id="price">$5</span></div>
+<span id="toggle" class="pointer" tabindex="0">Toggle menu</span>
+<div id="plain">Plain text that does nothing</div>
+<div id="inline" onclick="document.getElementById('out').textContent = 'inline clicked'">Run inline</div>
+<ul><li id="item" class="pointer">List item action</li></ul>
+<div class="card" id="withlink">Card with <a href="/basic.html">a real link</a></div>
+<button id="native">Native button</button>
+<div class="pointer" id="icon"></div>
+<div class="pointer" id="hidden" style="display:none">Hidden action</div>
+<p id="out">nothing yet</p>
+<script>
+const out = (t) => { document.getElementById('out').textContent = t; };
+document.getElementById('card').addEventListener('click', () => out('card clicked'));
+document.getElementById('toggle').addEventListener('click', () => out('toggle clicked'));
+document.getElementById('item').addEventListener('click', () => out('item clicked'));
+</script>
+</body></html>

@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::output::OutputStore;
 use crate::refs::{RefEntry, RefTable, format_ref, parse_ref};
 use crate::settle::{INSTALL_JS, SettleKind, Settled};
-use crate::snapshot::{AxTree, FrameAx, Rendered, SnapshotOptions, render};
+use crate::snapshot::{AxTree, CLICKABLE_ROLE, FrameAx, Rendered, SnapshotOptions, render};
 
 /// What to do when the page opens a JavaScript dialog.
 ///
@@ -449,40 +449,62 @@ impl Page {
         Ok(frames)
     }
 
-    /// Fetches the merged accessibility tree of the page and its frames.
+    /// Fetches the accessibility tree of one frame, with the backend id of
+    /// the `<iframe>` element hosting it.
+    ///
+    /// # Errors
+    /// Fails when the frame's tree cannot be fetched.
+    async fn fetch_frame(&self, f: &FrameInfo) -> Result<FrameAx> {
+        let tree = self
+            .call("Accessibility.getFullAXTree", json!({"frameId": f.id}))
+            .await?;
+        let owner = if f.parent.is_some() {
+            self.call("DOM.getFrameOwner", json!({"frameId": f.id}))
+                .await
+                .ok()
+                .and_then(|o| o["backendNodeId"].as_i64())
+        } else {
+            None
+        };
+        Ok(FrameAx {
+            frame_id: f.id.clone(),
+            loader_id: f.loader.clone(),
+            parent_frame: f.parent.clone(),
+            owner_backend: owner,
+            nodes: tree["nodes"].clone(),
+        })
+    }
+
+    /// Fetches the merged accessibility tree of the page and its frames; the
+    /// frames' trees and, with `detect`, the clickable elements without a
+    /// role are fetched concurrently.
     ///
     /// # Errors
     /// Fails when the main frame's tree cannot be fetched.
-    pub(crate) async fn fetch_tree(&self) -> Result<AxTree> {
+    pub(crate) async fn fetch_tree(&self, detect: bool) -> Result<AxTree> {
         let frames = self.frames().await?;
         let page_url = frames[0].url.clone();
+        let (fetched, clickables) = tokio::join!(
+            futures_util::future::join_all(frames.iter().map(|f| self.fetch_frame(f))),
+            async {
+                if detect {
+                    self.clickables().await
+                } else {
+                    Vec::new()
+                }
+            }
+        );
         let mut axes = Vec::new();
-        for (i, f) in frames.iter().enumerate() {
-            let tree = self
-                .call("Accessibility.getFullAXTree", json!({"frameId": f.id}))
-                .await;
-            let nodes = match tree {
-                Ok(t) => t["nodes"].clone(),
+        for (i, frame) in fetched.into_iter().enumerate() {
+            match frame {
+                Ok(ax) => axes.push(ax),
                 Err(e) if i == 0 => return Err(e),
-                Err(_) => continue,
-            };
-            let owner = if f.parent.is_some() {
-                self.call("DOM.getFrameOwner", json!({"frameId": f.id}))
-                    .await
-                    .ok()
-                    .and_then(|o| o["backendNodeId"].as_i64())
-            } else {
-                None
-            };
-            axes.push(FrameAx {
-                frame_id: f.id.clone(),
-                loader_id: f.loader.clone(),
-                parent_frame: f.parent.clone(),
-                owner_backend: owner,
-                nodes,
-            });
+                Err(_) => {}
+            }
         }
-        Ok(AxTree::build(&axes, &page_url))
+        let mut tree = AxTree::build(&axes, &page_url);
+        tree.mark_clickable(&clickables);
+        Ok(tree)
     }
 
     /// Takes a snapshot and makes it the baseline for the next diff.
@@ -493,7 +515,7 @@ impl Page {
     /// # Errors
     /// Propagates CDP errors.
     pub async fn snapshot(&self, opts: SnapshotOptions) -> Result<Rendered> {
-        let tree = self.fetch_tree().await?;
+        let tree = self.fetch_tree(true).await?;
         let mut state = lock(&self.inner.state);
         state.refs.sync_main_loader(&tree.main_loader);
         let rendered = render(&tree, &mut state.refs, opts, &tree.page_url);
@@ -509,7 +531,7 @@ impl Page {
     /// # Errors
     /// Propagates CDP errors.
     pub(crate) async fn peek(&self, opts: SnapshotOptions) -> Result<Rendered> {
-        let tree = self.fetch_tree().await?;
+        let tree = self.fetch_tree(true).await?;
         let mut state = lock(&self.inner.state);
         state.refs.sync_main_loader(&tree.main_loader);
         Ok(render(&tree, &mut state.refs, opts, &tree.page_url))
@@ -534,7 +556,9 @@ impl Page {
         exact: bool,
         nth: usize,
     ) -> Result<String> {
-        let tree = self.fetch_tree().await?;
+        let tree = self
+            .fetch_tree(role.is_some_and(|r| r.eq_ignore_ascii_case(CLICKABLE_ROLE)))
+            .await?;
         let idx = tree.find(role, name, exact, nth).ok_or_else(|| {
             Error::NotFound(format!(
                 "no element with role {:?} name {:?}",
@@ -569,7 +593,7 @@ impl Page {
         if let Some(object_id) = self.live_object(entry.key.backend).await {
             return Ok((n, object_id));
         }
-        let tree = self.fetch_tree().await?;
+        let tree = self.fetch_tree(entry.role == CLICKABLE_ROLE).await?;
         let idx = {
             let state = lock(&self.inner.state);
             if state.refs.entry(n).is_none() || state.refs.is_other_document(&tree.main_loader) {
