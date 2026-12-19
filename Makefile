@@ -2,7 +2,7 @@ export CARGO_TARGET_DIR := build
 export CARGO_BUILD_JOBS ?= 8
 export CEF_PATH ?= $(HOME)/.cache/hermit/cef
 
-.PHONY: fmt lint test build cef bench-login
+.PHONY: fmt lint test build cef bench bench-login
 
 cef:
 	cargo build -p cef-dll-sys
@@ -19,5 +19,7 @@ test: build
 build: cef
 	cargo build --workspace
 
-bench-login: build
+bench: build
 	cargo run -p hermit-mcp --example login_bench
+
+bench-login: bench
