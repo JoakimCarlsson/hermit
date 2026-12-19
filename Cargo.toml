@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/hermit-engine", "crates/hermit-agent", "crates/hermit-mcp"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.lints.rust]
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+missing_docs_in_private_items = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+
+[workspace.dependencies]
+cef = { version = "=158.1.1", default-features = false }
+cef-dll-sys = "=158.1.1"
+libc = "0.2"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = "0.30"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-tungstenite = "0.30"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rquickjs = { version = "0.15", features = ["futures"] }
