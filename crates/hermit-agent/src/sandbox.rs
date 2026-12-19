@@ -41,11 +41,12 @@ const PRELUDE: &str = r#"
   delete globalThis.__call;
   delete globalThis.__log;
   const invoke = async (name, args) => {
-    const r = JSON.parse(await call(name, JSON.stringify(args === undefined ? null : args)));
+    const r = JSON.parse(await call(name, JSON.stringify(args === undefined ? null : args, (k, v) => v instanceof RegExp ? { $regexp: String(v) } : v)));
     if (r.error !== undefined) throw new Error(r.error);
     return r.ok;
   };
-  const opts = (v, key) => (v !== null && typeof v === 'object' && !Array.isArray(v)) ? v : (v === undefined ? {} : { [key]: v });
+  const rx = (p) => p instanceof RegExp ? `(?${p.flags.includes('s') ? 's' : ''}${p.flags.includes('m') ? 'm' : ''}${p.flags.includes('i') ? 'i' : '-i'})${p.source}` : p;
+  const opts = (v, key) => (v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof RegExp)) ? v : (v === undefined ? {} : { [key]: v });
   const handle = (tab) => {
     const h = {
       navigate: (url) => invoke('navigate', { tab, url }),
@@ -66,7 +67,7 @@ const PRELUDE: &str = r#"
       drag: (from, to) => invoke('drag', { tab, from, to }),
       upload: (ref, paths) => invoke('upload', { tab, ref, paths: Array.isArray(paths) ? paths : [paths] }),
       pdf: (path) => invoke('pdf', { tab, path }),
-      grep: (pattern, o) => invoke('grep', Object.assign({ tab, pattern }, typeof o === 'string' ? { over: o } : (o || {}))),
+      grep: (pattern, o) => invoke('grep', Object.assign({ tab, pattern: rx(pattern) }, typeof o === 'string' ? { over: o } : (o || {}))),
       read: (o) => invoke('read', Object.assign({ tab }, typeof o === 'string' ? { format: o } : (o || {}))),
       downloads: () => invoke('downloads', { tab }),
     };
@@ -162,16 +163,56 @@ impl RunOutcome {
     }
 }
 
+/// Names the JavaScript type of a bridged argument for error messages.
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(o) if o.contains_key("$regexp") => "RegExp",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Reads a required string argument.
+///
+/// # Errors
+/// `InvalidArgument` when the argument is absent (`missing string argument
+/// "key"`) or not a string (`argument "key" must be a string, got <type>`).
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::InvalidArgument(format!("missing string argument {key:?}")))
+    match args.get(key) {
+        None | Some(Value::Null) => Err(Error::InvalidArgument(format!(
+            "missing string argument {key:?}"
+        ))),
+        Some(Value::String(s)) => Ok(s),
+        Some(other) => Err(Error::InvalidArgument(format!(
+            "argument {key:?} must be a string, got {}",
+            type_name(other)
+        ))),
+    }
 }
 
 /// Reads an optional string argument (`null` counts as absent).
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
+}
+
+/// Reads an optional string argument, rejecting a present value of another type.
+///
+/// # Errors
+/// `InvalidArgument` (`argument "key" must be a string, got <type>`) when the
+/// value is neither absent, `null` nor a string.
+fn checked_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => Err(Error::InvalidArgument(format!(
+            "argument {key:?} must be a string, got {}",
+            type_name(other)
+        ))),
+    }
 }
 
 /// Condenses an action outcome into the small value scripts receive.
@@ -262,9 +303,9 @@ async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> 
                 "wait_for" => Ok(summary(
                     &quick
                         .wait_for(&WaitOptions {
-                            text: opt_str(args, "text").map(str::to_string),
-                            selector: opt_str(args, "selector").map(str::to_string),
-                            reference: opt_str(args, "ref").map(str::to_string),
+                            text: checked_str(args, "text")?.map(str::to_string),
+                            selector: checked_str(args, "selector")?.map(str::to_string),
+                            reference: checked_str(args, "ref")?.map(str::to_string),
                             gone: args.get("gone").and_then(Value::as_bool).unwrap_or(false),
                             timeout_ms: args
                                 .get("timeout")

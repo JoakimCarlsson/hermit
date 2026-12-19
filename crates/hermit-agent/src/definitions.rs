@@ -34,7 +34,7 @@ const REF: Prop = ("ref", "string", "");
 /// What `run` does and every call of its sandbox, for the [`Profile::Run`] listing.
 const RUN_REFERENCE: &str = "Run an async JS function body in a sandbox; `return` JSON. Batch many steps in one call; the response is the result, logs and one final page diff.\n\
 Actions (resolve to {message}): page.navigate(url) click(ref | {x,y}) hover(ref) type(ref|null, text) fill(ref, text) select(ref, value) check(ref, on=true) press(key, {modifiers, ref}) scroll({ref, direction, amount}) drag(fromRef, toRef) upload(ref, paths) waitFor({text|selector|ref, gone, timeout}).\n\
-Reads: page.snapshot({interactive=true, maxDepth}) -> lines `- role \"name\" [ref=eN]` (clickable = div/span with a click handler); find({role, name, exact, nth}) -> ref; grep(regex, {over:'snapshot'|'text', limit}) -> lines; read({format:'text'|'markdown'|'links', selector, max_chars}); url(); text(); evaluate(js); pdf(path?); downloads().\n\
+Reads: page.snapshot({interactive=true, maxDepth}) -> lines `- role \"name\" [ref=eN]` (clickable = div/span with a click handler); find({role, name, exact, nth}) -> ref; grep(string|RegExp (no i flag = case-sensitive; no lookaround), {over:'snapshot'|'text', limit}) -> lines; read({format:'text'|'markdown'|'links', selector, max_chars}); url(); text(); evaluate(js); pdf(path?); downloads().\n\
 browser.tabs() open(url) close(id) select(id) page(id); log(...). Errors throw. Results over 30 KB are stored: read_output.";
 
 /// Builds a JSON Schema object from properties; `required` lists the

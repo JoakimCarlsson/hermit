@@ -114,6 +114,67 @@ async fn action_errors_become_exceptions() {
     env.close().await;
 }
 
+/// `page.grep` takes a RegExp: no `i` flag is case-sensitive, `i` is not,
+/// options still work, and unsupported patterns name themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn grep_accepts_regexp() {
+    let env = Env::at("basic.html").await;
+    let script = r#"
+        const sensitive = await page.grep(/welcome/);
+        const insensitive = await page.grep(/welcome/i);
+        const exact = await page.grep(/Welcome/, { over: 'text', limit: 1 });
+        const alt = await page.grep(/ONE|Two/i, 'text');
+        let lookaround = '';
+        try { await page.grep(/(?=Welcome)/); } catch (e) { lookaround = String(e.message); }
+        return { sensitive, insensitive, exact, alt, lookaround };
+    "#;
+    let out = run(&env.browser, script, RunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(out.error, None, "{:?}", out);
+    let v = out.value.unwrap();
+    assert!(!v["sensitive"].to_string().contains("Welcome"), "{v}");
+    assert!(v["insensitive"].to_string().contains("Welcome"), "{v}");
+    assert!(v["exact"].to_string().contains("Welcome"), "{v}");
+    assert!(v["alt"].to_string().contains("One"), "{v}");
+    assert!(v["alt"].to_string().contains("Two"), "{v}");
+    assert!(
+        v["lookaround"].as_str().unwrap().contains("(?=Welcome)"),
+        "{v}"
+    );
+    env.close().await;
+}
+
+/// A wrong-typed string argument says what was given; an absent one says missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_typed_argument_names_the_type() {
+    let env = Env::at("basic.html").await;
+    let script = r#"
+        const msgs = [];
+        try { await page.waitFor({ text: /Welcome/ }); } catch (e) { msgs.push(String(e.message)); }
+        try { await page.waitFor(/Welcome/); } catch (e) { msgs.push(String(e.message)); }
+        try { await page.navigate(); } catch (e) { msgs.push(String(e.message)); }
+        try { await page.fill('e1', 5); } catch (e) { msgs.push(String(e.message)); }
+        return msgs;
+    "#;
+    let out = run(&env.browser, script, RunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(out.error, None, "{:?}", out);
+    let v = out.value.unwrap();
+    let m: Vec<String> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    assert!(m[0].contains("must be a string, got RegExp"), "{m:?}");
+    assert!(m[1].contains("must be a string, got RegExp"), "{m:?}");
+    assert!(m[2].contains("missing string argument"), "{m:?}");
+    assert!(m[3].contains("must be a string, got number"), "{m:?}");
+    env.close().await;
+}
+
 /// A busy loop is stopped by the wall-clock budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_loop_exceeds_budget() {

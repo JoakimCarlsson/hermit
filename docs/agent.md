@@ -287,6 +287,9 @@ On `Browser`: `tabs`, `open`, `close`, `select`, `page`, `active`,
   text). At most `limit` lines (default 100) come back, each cut at 300
   characters, followed by `… N more matches` when there were more; no hit is
   `no match`.
+  In the `run` sandbox the pattern may also be a JavaScript `RegExp`: without
+  the `i` flag it matches case-sensitively (`(?-i)` is prefixed), `s` and `m`
+  become inline flags, `g`/`y`/`u`/`d` are ignored.
 * `read_content(format, selector, max_chars)` runs an injected walker over the
   page or the element of a CSS selector, skipping hidden elements (`hidden`,
   `aria-hidden`, `display: none`), scripts and styles: `text` is the visible
@@ -326,7 +329,8 @@ page.press(key, {modifiers, ref} | [modifiers])
 page.scroll({ref, direction, amount})    page.waitFor({text|selector|ref, gone, timeout})
 page.snapshot({interactive, maxDepth})   -> string
 page.find({role, name, exact, nth})      -> ref string
-page.grep(regex, {over, limit} | over)   -> array of lines
+page.grep(regex, {over, limit} | over)   -> array of lines; regex is a string or a RegExp
+                                         (no `i` flag = case-sensitive; `s`/`m` honoured; no lookaround)
 page.read({format, selector, max_chars} | format) -> string
 page.url()  page.text()  page.evaluate(js)  -> JSON value
 page.pdf(path?)                          -> path
