@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Mutating</title></head>
+<body>
+<h1>Busy</h1>
+<p id="counter">0</p>
+<button id="noop">Noop</button>
+<script>
+let n = 0;
+setInterval(() => { document.getElementById('counter').textContent = String(++n); }, 10);
+</script>
+</body></html>

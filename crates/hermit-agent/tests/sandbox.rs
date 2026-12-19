@@ -1,0 +1,227 @@
+//! The `run` sandbox: scripts, budgets, memory limit and large results.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::Env;
+use hermit_agent::{RunOptions, ToolOptions, ToolSet, run};
+
+/// Options with a short budget.
+fn budget(ms: u64) -> RunOptions {
+    RunOptions {
+        budget: Duration::from_millis(ms),
+        ..RunOptions::default()
+    }
+}
+
+/// A whole login in one script call returns only what the script returns,
+/// plus one final diff of the active page.
+#[tokio::test(flavor = "multi_thread")]
+async fn login_script_in_one_call() {
+    let env = Env::new().await;
+    let script = format!(
+        r#"
+        await page.navigate("{}");
+        const user = await page.find({{ role: "textbox", name: "Username" }});
+        const pass = await page.find({{ role: "textbox", name: "Password" }});
+        await page.fill(user, "alice");
+        await page.fill(pass, "secret");
+        const submit = await page.find({{ role: "button", name: "Log in" }});
+        const r = await page.click(submit);
+        const heading = await page.find({{ role: "heading", name: "Welcome" }});
+        log("clicked", r.message.startsWith("clicked"));
+        return {{ url: await page.url(), heading, text: (await page.text()).trim() }};
+        "#,
+        env.url("login.html")
+    );
+    let out = run(&env.browser, &script, RunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(out.error, None, "{:?}", out);
+    let value = out.value.clone().unwrap();
+    assert!(value["url"].as_str().unwrap().ends_with("/login.html"));
+    assert_eq!(value["text"], "Welcome, alice");
+    assert!(value["heading"].as_str().unwrap().starts_with('e'));
+    assert_eq!(out.logs, vec!["clicked true".to_string()]);
+    let text = out.render();
+    assert!(text.starts_with("result: {"), "{text}");
+    assert!(text.contains("logs:\n  clicked true"), "{text}");
+    assert!(text.contains("Welcome, alice"), "{text}");
+    assert_eq!(
+        text.matches("snapshot:").count() + text.matches("diff:").count(),
+        1,
+        "{text}"
+    );
+    env.close().await;
+}
+
+/// The sandbox exposes tabs, evaluate, snapshot and wait helpers.
+#[tokio::test(flavor = "multi_thread")]
+async fn script_api_surface() {
+    let env = Env::at("form.html").await;
+    let script = r#"
+        const snap = await page.snapshot({ interactive: true });
+        const name = await page.find({ role: "textbox", name: "Name" });
+        await page.type(name, "Zed");
+        await page.press("Tab");
+        await page.select(await page.find({ role: "combobox" }), "Blue");
+        await page.waitFor({ text: "picked:b", timeout: 2000 });
+        await page.scroll({ direction: "down" });
+        await page.hover(await page.find({ name: "Hover target" }));
+        const value = await page.evaluate("document.getElementById('name').value");
+        const tabs = await browser.tabs();
+        const opened = await browser.open("about:blank");
+        const after = await browser.tabs();
+        await browser.close(opened.id);
+        const listed = (list, id) => list.some((t) => t.id === id);
+        const closed = await browser.tabs();
+        return { snapHasName: snap.includes("Name"), value, openedListed: listed(after, opened.id), beforeListed: listed(tabs, opened.id), closedListed: listed(closed, opened.id) };
+    "#;
+    let out = run(&env.browser, script, RunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(out.error, None, "{:?}", out);
+    let v = out.value.unwrap();
+    assert_eq!(v["snapHasName"], true);
+    assert_eq!(v["value"], "Zed");
+    assert_eq!(v["openedListed"], true);
+    assert_eq!(v["beforeListed"], false);
+    assert_eq!(v["closedListed"], false);
+    env.close().await;
+}
+
+/// Errors thrown by actions surface as script exceptions catchable in JS.
+#[tokio::test(flavor = "multi_thread")]
+async fn action_errors_become_exceptions() {
+    let env = Env::at("basic.html").await;
+    let script = r#"
+        try { await page.click("e9999"); return "no error"; }
+        catch (e) { return String(e.message); }
+    "#;
+    let out = run(&env.browser, script, RunOptions::default())
+        .await
+        .unwrap();
+    assert!(out.value.unwrap().as_str().unwrap().contains("bad ref"));
+    let failing = run(
+        &env.browser,
+        "throw new Error('boom')",
+        RunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(failing.error.unwrap().contains("boom"));
+    env.close().await;
+}
+
+/// A busy loop is stopped by the wall-clock budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_loop_exceeds_budget() {
+    let env = Env::at("basic.html").await;
+    let started = Instant::now();
+    let out = run(&env.browser, "while (true) {}", budget(500))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
+    let error = out.error.expect("error");
+    assert!(error.contains("wall-clock budget"), "{error}");
+    assert!(out.outcome.is_some(), "the final diff is still attached");
+    env.close().await;
+}
+
+/// A never-resolving await is stopped by the same budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn never_resolving_await_exceeds_budget() {
+    let env = Env::at("basic.html").await;
+    let started = Instant::now();
+    let out = run(&env.browser, "await new Promise(() => {});", budget(500))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(out.error.expect("error").contains("wall-clock budget"));
+    env.close().await;
+}
+
+/// The budget covers the whole script, including slow page actions.
+#[tokio::test(flavor = "multi_thread")]
+async fn budget_covers_slow_actions() {
+    let env = Env::at("basic.html").await;
+    let started = Instant::now();
+    let out = run(
+        &env.browser,
+        "await page.waitFor({ selector: '#never', timeout: 20000 });",
+        budget(800),
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(out.error.expect("error").contains("budget"));
+    env.close().await;
+}
+
+/// Allocating without bound hits the 64 MiB limit and fails cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_limit_is_enforced() {
+    let env = Env::at("basic.html").await;
+    let script = "const keep = []; for (;;) { keep.push('x'.repeat(1000000) + keep.length); }";
+    let started = Instant::now();
+    let out = run(&env.browser, script, RunOptions::default())
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let error = out.error.expect("error");
+    assert!(error.to_lowercase().contains("memory"), "{error}");
+    env.close().await;
+}
+
+/// A result over 30 KB is stored and read back in slices with `read_output`.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_result_is_stored_and_readable() {
+    let env = Env::at("basic.html").await;
+    let tools = ToolSet::from_browser(env.browser.clone(), ToolOptions::default());
+    let r = tools
+        .call(
+            "run",
+            serde_json::json!({"script": "return 'a'.repeat(40000) + 'END';"}),
+        )
+        .await
+        .unwrap();
+    assert!(r.text.contains("output stored as out-1"), "{}", r.text);
+    assert!(r.text.len() < 3000);
+    let total = "result: \"".len() + 40_003 + 1;
+    let first = tools
+        .call(
+            "read_output",
+            serde_json::json!({"id": "out-1", "offset": 0, "limit": 100}),
+        )
+        .await
+        .unwrap();
+    assert!(first.text.contains("result: \"aaaa"), "{}", first.text);
+    assert!(first.text.contains("[more: read_output offset=100]"));
+    let tail = tools
+        .call(
+            "read_output",
+            serde_json::json!({"id": "out-1", "offset": total - 20, "limit": 1000}),
+        )
+        .await
+        .unwrap();
+    assert!(tail.text.contains("aEND\""), "{}", tail.text);
+    assert!(!tail.text.contains("[more:"), "{}", tail.text);
+    let missing = tools
+        .call("read_output", serde_json::json!({"id": "out-99"}))
+        .await;
+    assert!(missing.is_err());
+    env.close().await;
+}

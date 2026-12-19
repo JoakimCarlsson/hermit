@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Diff</title></head>
+<body>
+<h1>Items</h1>
+<button id="add">Add</button>
+<ul id="list">
+<li>Item 1</li><li>Item 2</li><li>Item 3</li><li>Item 4</li><li>Item 5</li>
+<li>Item 6</li><li>Item 7</li><li>Item 8</li><li>Item 9</li><li>Item 10</li>
+</ul>
+<script>
+document.getElementById('add').onclick = () => {
+  const li = document.createElement('li');
+  li.textContent = 'Item new';
+  const list = document.getElementById('list');
+  list.insertBefore(li, list.children[5]);
+};
+</script>
+</body></html>
