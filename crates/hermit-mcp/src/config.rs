@@ -3,6 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use hermit_agent::Profile;
 use hermit_engine::launcher::Mode;
 
 /// Port used by `--http` when no port is given.
@@ -24,6 +25,13 @@ BROWSER:
     --mode MODE          headless (default) or window; ignored with --cdp
     --profile DIR        profile directory of the helper; ignored with --cdp
     --helper PATH        path of the hermit helper binary; ignored with --cdp
+    --allow-vendor-services
+                         keep Chromium's vendor background services (default: off); ignored with --cdp
+    --net-log FILE       write Chromium's network log to FILE; ignored with --cdp
+
+TOOLS:
+    --tools PROFILE      full (default): every tool listed; run: only `run` and `read_output` listed
+    --download-dir DIR   where downloads and PDFs are saved (default ~/.cache/hermit/downloads)
 
     -h, --help           print this text
     -V, --version        print the version
@@ -56,6 +64,10 @@ pub struct LaunchOptions {
     pub profile: Option<PathBuf>,
     /// Helper binary; searched for when `None`.
     pub helper: Option<PathBuf>,
+    /// Keep the helper's vendor background services enabled.
+    pub allow_vendor_services: bool,
+    /// File receiving the helper's network log.
+    pub net_log: Option<PathBuf>,
 }
 
 /// A fully parsed command line.
@@ -65,6 +77,10 @@ pub struct Config {
     pub transport: Transport,
     /// The chosen browser source.
     pub source: BrowserSource,
+    /// The tool profile `tools/list` answers with.
+    pub tools: Profile,
+    /// Download directory; the agent's default when `None`.
+    pub download_dir: Option<PathBuf>,
 }
 
 /// What the command line asks the program to do.
@@ -119,6 +135,18 @@ fn parse_mode(value: &str) -> Result<Mode, ConfigError> {
     }
 }
 
+/// Parses a tool profile name, accepting only `full` and `run`.
+fn parse_profile(value: &str) -> Result<Profile, ConfigError> {
+    match value {
+        "full" => Ok(Profile::Full),
+        "run" => Ok(Profile::Run),
+        other => Err(ConfigError::BadValue {
+            flag: "--tools".into(),
+            value: other.into(),
+        }),
+    }
+}
+
 /// Returns the value following a flag, consuming it.
 fn value_of<I: Iterator<Item = String>>(flag: &str, args: &mut I) -> Result<String, ConfigError> {
     args.next()
@@ -141,6 +169,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
     let mut profile = None;
     let mut helper = None;
     let mut cdp = None;
+    let mut tools = Profile::Full;
+    let mut download_dir = None;
+    let mut allow_vendor_services = false;
+    let mut net_log = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
@@ -159,6 +191,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
             "--profile" => profile = Some(PathBuf::from(value_of(&arg, &mut args)?)),
             "--helper" => helper = Some(PathBuf::from(value_of(&arg, &mut args)?)),
             "--cdp" => cdp = Some(value_of(&arg, &mut args)?),
+            "--tools" => tools = parse_profile(&value_of(&arg, &mut args)?)?,
+            "--download-dir" => download_dir = Some(PathBuf::from(value_of(&arg, &mut args)?)),
+            "--allow-vendor-services" => allow_vendor_services = true,
+            "--net-log" => net_log = Some(PathBuf::from(value_of(&arg, &mut args)?)),
             _ => {
                 if let Some(port) = arg.strip_prefix("--http=") {
                     let port = port.parse::<u16>().map_err(|_| ConfigError::BadValue {
@@ -166,6 +202,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
                         value: port.into(),
                     })?;
                     transport = Transport::Http(port);
+                } else if let Some(value) = arg.strip_prefix("--tools=") {
+                    tools = parse_profile(value)?;
                 } else {
                     return Err(ConfigError::UnknownFlag(arg));
                 }
@@ -178,9 +216,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
             mode,
             profile,
             helper,
+            allow_vendor_services,
+            net_log,
         }),
     };
-    Ok(Command::Serve(Config { transport, source }))
+    Ok(Command::Serve(Config {
+        transport,
+        source,
+        tools,
+        download_dir,
+    }))
 }
 
 #[cfg(test)]
@@ -205,8 +250,12 @@ mod tests {
                 mode: Mode::Headless,
                 profile: None,
                 helper: None,
+                allow_vendor_services: false,
+                net_log: None,
             })
         );
+        assert_eq!(config.tools, Profile::Full);
+        assert_eq!(config.download_dir, None);
     }
 
     /// `--http` with and without a port.
@@ -253,8 +302,36 @@ mod tests {
                 mode: Mode::Window,
                 profile: Some("/p".into()),
                 helper: Some("/bin/hermit".into()),
+                allow_vendor_services: false,
+                net_log: None,
             })
         );
+    }
+
+    /// The tool profile, download directory and helper passthrough options are collected.
+    #[test]
+    fn tools_and_passthrough_options() {
+        let Command::Serve(config) = parse(args(
+            "--tools run --download-dir /d --allow-vendor-services --net-log /n.json",
+        ))
+        .unwrap() else {
+            panic!("expected serve");
+        };
+        assert_eq!(config.tools, Profile::Run);
+        assert_eq!(config.download_dir, Some("/d".into()));
+        let BrowserSource::Launch(launch) = config.source else {
+            panic!("expected launch");
+        };
+        assert!(launch.allow_vendor_services);
+        assert_eq!(launch.net_log, Some("/n.json".into()));
+        let Command::Serve(config) = parse(args("--tools=full")).unwrap() else {
+            panic!("expected serve");
+        };
+        assert_eq!(config.tools, Profile::Full);
+        assert!(matches!(
+            parse(args("--tools nope")),
+            Err(ConfigError::BadValue { .. })
+        ));
     }
 
     /// Bad input is reported precisely.

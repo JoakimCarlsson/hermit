@@ -115,3 +115,60 @@ fn pipelined_tool_calls_run_in_order() {
     );
     assert!(client.finish());
 }
+
+/// Names of the tools `tools/list` returns.
+fn listed_names(client: &mut McpClient) -> Vec<String> {
+    let listed = client.request("tools/list", json!({}));
+    listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect()
+}
+
+/// `--tools run` lists only `run` and `read_output`, `--tools full` (the default) lists every tool.
+#[test]
+fn tools_profile_selects_the_listing() {
+    let mut run = McpClient::spawn(&[
+        "--tools".into(),
+        "run".into(),
+        "--cdp".into(),
+        "http://127.0.0.1:1".into(),
+    ]);
+    run.initialize();
+    assert_eq!(listed_names(&mut run), ["run", "read_output"]);
+    assert!(run.finish());
+    let mut full = McpClient::spawn(&["--cdp".into(), "http://127.0.0.1:1".into()]);
+    full.initialize();
+    let names = listed_names(&mut full);
+    for expected in [
+        "snapshot", "grep", "read", "evaluate", "upload", "pdf", "drag", "run",
+    ] {
+        assert!(names.iter().any(|n| n == expected), "missing {expected}");
+    }
+    assert!(names.len() > 20, "{names:?}");
+    assert!(full.finish());
+}
+
+/// With the `run` profile every tool is still callable, and a bad profile is a usage error.
+#[test]
+fn run_profile_keeps_every_tool_callable() {
+    let chromium = Chromium::start();
+    let mut client = McpClient::spawn(&[
+        "--tools".into(),
+        "run".into(),
+        "--cdp".into(),
+        chromium.endpoint.clone(),
+    ]);
+    client.initialize();
+    let reply = client.call_tool("tab_list", json!({}));
+    assert!(!reply.is_error, "{}", reply.text);
+    assert!(client.finish());
+    let status = std::process::Command::new(common::mcp_binary())
+        .args(["--tools", "nope"])
+        .output()
+        .expect("run hermit-mcp")
+        .status;
+    assert_eq!(status.code(), Some(2));
+}

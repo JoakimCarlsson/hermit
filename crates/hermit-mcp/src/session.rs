@@ -1,8 +1,9 @@
 //! The browser behind the server: attached over CDP, or started on first use.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 
-use hermit_agent::ToolSet;
+use hermit_agent::{ToolOptions, ToolSet};
 use hermit_engine::launcher::{Helper, HelperOptions};
 use tokio::sync::OnceCell;
 
@@ -19,16 +20,25 @@ pub struct Session {
     tools: OnceCell<ToolSet>,
     /// The helper this session started, if any.
     helper: Mutex<Option<Helper>>,
+    /// Download directory handed to the tools; their default when `None`.
+    download_dir: Option<PathBuf>,
 }
 
 impl Session {
     /// Creates a session; nothing is started yet.
     #[must_use]
     pub fn new(source: BrowserSource) -> Session {
+        Session::with_download_dir(source, None)
+    }
+
+    /// Creates a session whose downloads and PDFs go to `download_dir`.
+    #[must_use]
+    pub fn with_download_dir(source: BrowserSource, download_dir: Option<PathBuf>) -> Session {
         Session {
             source,
             tools: OnceCell::new(),
             helper: Mutex::new(None),
+            download_dir,
         }
     }
 
@@ -55,7 +65,11 @@ impl Session {
                 endpoint
             }
         };
-        match ToolSet::connect(&endpoint).await {
+        let options = ToolOptions {
+            download_dir: self.download_dir.clone(),
+            ..ToolOptions::default()
+        };
+        match ToolSet::connect_with(&endpoint, options).await {
             Ok(tools) => Ok(tools),
             Err(error) => {
                 self.shutdown().await;
@@ -66,10 +80,15 @@ impl Session {
         }
     }
 
-    /// Stops the helper this session started, if any, and waits for it.
+    /// Closes the tabs this session opened, then stops the helper it started,
+    /// if any, and waits for it.
     ///
-    /// Attached browsers are left running.
+    /// Tabs that were already open in an attached browser stay open, and
+    /// attached browsers are left running.
     pub async fn shutdown(&self) {
+        if let Some(tools) = self.tools.get() {
+            tools.browser().close_created().await;
+        }
         let helper = self.helper.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(helper) = helper {
             let _ = tokio::task::spawn_blocking(move || helper.shutdown()).await;
@@ -83,6 +102,8 @@ async fn spawn_helper(options: LaunchOptions) -> Result<Helper, String> {
         mode: options.mode,
         profile_dir: options.profile,
         helper_path: options.helper,
+        net_log: options.net_log,
+        allow_vendor_services: options.allow_vendor_services,
         ..HelperOptions::default()
     };
     tokio::task::spawn_blocking(move || Helper::spawn(helper_options))
@@ -112,6 +133,8 @@ mod tests {
             mode: hermit_engine::launcher::Mode::Headless,
             profile: None,
             helper: Some("/nonexistent/hermit".into()),
+            allow_vendor_services: false,
+            net_log: None,
         }));
         let error = session.tools().await.err().expect("must fail");
         assert!(error.contains("cannot start"), "{error}");

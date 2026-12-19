@@ -404,3 +404,49 @@ impl Drop for McpClient {
         self.finish();
     }
 }
+
+/// Fetches `path` from a DevTools HTTP endpoint such as `http://127.0.0.1:9222` and parses the JSON body.
+///
+/// # Panics
+///
+/// Panics when the endpoint cannot be reached or does not answer JSON.
+pub fn devtools_json(endpoint: &str, path: &str) -> Value {
+    let address = endpoint.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).expect("connect to devtools");
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("send request");
+    let mut reader = BufReader::new(stream);
+    let mut length = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read header");
+        let line = line.trim().to_ascii_lowercase();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = value.trim().parse().expect("content length");
+        }
+    }
+    let mut body = vec![0u8; length];
+    std::io::Read::read_exact(&mut reader, &mut body).expect("read body");
+    serde_json::from_slice(&body).expect("devtools answers JSON")
+}
+
+/// Ids of the page targets of a DevTools endpoint.
+///
+/// # Panics
+///
+/// Panics under the conditions of [`devtools_json`].
+pub fn page_ids(endpoint: &str) -> Vec<String> {
+    devtools_json(endpoint, "/json/list")
+        .as_array()
+        .expect("target list")
+        .iter()
+        .filter(|target| target["type"] == "page")
+        .filter_map(|target| target["id"].as_str().map(String::from))
+        .collect()
+}

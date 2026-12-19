@@ -3,7 +3,9 @@
 //! The server is transport-neutral: transports hand it one message at a time
 //! and send back what it returns.
 
-use hermit_agent::ToolSet;
+use std::path::PathBuf;
+
+use hermit_agent::{Profile, ToolSet};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
@@ -78,6 +80,8 @@ fn tool_error(message: &str) -> Value {
 pub struct Server {
     /// The browser session behind `tools/call`.
     session: Session,
+    /// The tool profile `tools/list` answers with.
+    profile: Profile,
     /// Held while a tool runs, so tool calls execute one at a time in the
     /// order they asked for it (tokio's mutex is first come, first served).
     calls: Mutex<()>,
@@ -87,8 +91,20 @@ impl Server {
     /// Creates a server; the browser is started on the first tool call.
     #[must_use]
     pub fn new(source: BrowserSource) -> Server {
+        Server::configured(source, Profile::Full, None)
+    }
+
+    /// Creates a server listing the tools of `profile` and saving downloads
+    /// in `download_dir`; the browser is started on the first tool call.
+    #[must_use]
+    pub fn configured(
+        source: BrowserSource,
+        profile: Profile,
+        download_dir: Option<PathBuf>,
+    ) -> Server {
         Server {
-            session: Session::new(source),
+            session: Session::with_download_dir(source, download_dir),
+            profile,
             calls: Mutex::new(()),
         }
     }
@@ -167,7 +183,7 @@ impl Server {
         match method {
             "initialize" => Ok(initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(list_tools()),
+            "tools/list" => Ok(list_tools(self.profile)),
             "tools/call" => self.call_tool(params).await,
             other => Err(RpcError::new(
                 METHOD_NOT_FOUND,
@@ -235,9 +251,9 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-/// Answers `tools/list` from the tool set's definitions.
-fn list_tools() -> Value {
-    let tools: Vec<Value> = ToolSet::definitions()
+/// Answers `tools/list` from the definitions of `profile`.
+pub fn list_tools(profile: Profile) -> Value {
+    let tools: Vec<Value> = ToolSet::definitions_for(profile)
         .into_iter()
         .map(|def| {
             json!({
@@ -328,6 +344,37 @@ mod tests {
         let run = tools.iter().find(|t| t["name"] == "run").expect("run tool");
         assert_eq!(run["inputSchema"]["type"], "object");
         assert!(run["description"].as_str().is_some_and(|d| !d.is_empty()));
+    }
+
+    /// The `run` profile lists only `run` and `read_output`, yet every tool stays callable.
+    #[tokio::test]
+    async fn run_profile_lists_two_tools() {
+        let server = Server::configured(
+            BrowserSource::Attach("http://127.0.0.1:1".into()),
+            Profile::Run,
+            None,
+        );
+        let reply = send(
+            &server,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, ["run", "read_output"]);
+        let reply = send(
+            &server,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                   "params": {"name": "tab_list", "arguments": {}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
     }
 
     /// Only tool calls and batches need ordering.

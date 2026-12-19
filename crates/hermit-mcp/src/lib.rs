@@ -25,7 +25,11 @@ use rpc::Server;
 ///
 /// Returns the I/O error when the HTTP port cannot be bound or accepting fails.
 pub async fn run(config: Config) -> io::Result<()> {
-    let server = Arc::new(Server::new(config.source));
+    let server = Arc::new(Server::configured(
+        config.source,
+        config.tools,
+        config.download_dir,
+    ));
     let result = tokio::select! {
         result = serve_transport(Arc::clone(&server), config.transport) => result,
         () = termination() => Ok(()),
