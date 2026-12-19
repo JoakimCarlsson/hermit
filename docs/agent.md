@@ -158,7 +158,8 @@ rewrites its text every 50 ms yields `no change`. Two details keep that
 honest: lines of role `text` count with ref `0` (scripts that set
 `textContent` replace the text node, which would otherwise look like a
 structural change), and live regions (`alert`, `alertdialog`, `status`) include
-their whole line, because a changed announcement is meaningful.
+their whole line, and in the full view (`interactive: false`) the text lines
+below them too, because a changed announcement is meaningful.
 
 Without an earlier snapshot the response carries the full snapshot.
 
@@ -213,6 +214,12 @@ event before settling. A response reports how long settling took through
 the page mutated since the action ended; a later mutation falls back to the
 100 ms rule (same cap). Effects of such actions that arrive later than 30 ms
 (a lazy-load fetch after a scroll) show up in the next response's diff.
+
+A response made while the main frame is still loading (a slow navigation
+started by a click, still running when the cap ended the settle) ends with
+`note: page still loading; snapshot again or use wait_for`. The `snapshot`
+tool waits for a running load (up to the navigation cap) before it reads the
+page and adds the same note if the load is still going.
 
 `wait_for` polls every 20 ms and does not settle when its condition already
 holds. `check` on a control that already has the wanted state does not settle
@@ -412,6 +419,11 @@ tool accepts an optional `tab` (tab id); every action tool an optional `diff`.
 | `pdf` | `path?` |
 | `run` | `script`, `timeout_ms?` |
 | `read_output` | `id`, `offset?`, `limit?` |
+
+A `Browser` remembers the tabs its own connection created (`tab_open`, the
+sandbox's `browser.open`, the blank tab made when a browser has none).
+`Browser::created_tabs` lists them and `Browser::close_created` closes them,
+leaving every other tab alone; `hermit-mcp` calls it when it exits.
 
 ### Profiles
 

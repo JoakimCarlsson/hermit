@@ -2,8 +2,9 @@
 
 `hermit-mcp` serves the [`hermit-agent`](agent.md) tools over the Model
 Context Protocol. It holds no browser logic: it parses arguments, speaks
-JSON-RPC, and delegates `tools/list` to `ToolSet::definitions()` and
-`tools/call` to `ToolSet::call()`.
+JSON-RPC, and delegates `tools/list` to `ToolSet::definitions_for(profile)` and
+`tools/call` to `ToolSet::call()`. New agent tools and options therefore show
+up here without changes.
 
 ## Why hand-written JSON-RPC and not `rmcp`
 
@@ -20,17 +21,23 @@ sampling or server-sent events, switching to `rmcp` is a contained change in
 ## Running
 
 ```
-hermit-mcp [--http [PORT]] [--cdp ENDPOINT | --mode headless|window --profile DIR --helper PATH]
+hermit-mcp [--http [PORT]] [--tools full|run] [--download-dir DIR]
+           [--cdp ENDPOINT | --mode headless|window --profile DIR --helper PATH
+            --allow-vendor-services --net-log FILE]
 ```
 
 | Flag | Meaning |
 | --- | --- |
 | *(none)* | stdio transport: one JSON-RPC message per line on stdin/stdout. Logs go to stderr only. |
 | `--http [PORT]` | Streamable-HTTP style endpoint `POST http://127.0.0.1:PORT/mcp`. Default port 8808; port 0 picks a free one. The chosen address is printed to stderr as `hermit-mcp: listening on http://127.0.0.1:PORT/mcp`. |
+| `--tools full\|run` | The tool profile `tools/list` answers with (default `full`). `full` lists every tool; `run` lists only `run` and `read_output`, with a complete reference of the sandbox in the `run` description, a single-tool surface for clients that pay for every listed definition. Every tool stays callable under either profile. See [Tool profiles](#tool-profiles). |
+| `--download-dir DIR` | Where downloads and PDFs are saved (default `~/.cache/hermit/downloads`). Applies to the helper and to `--cdp`. |
 | `--cdp ENDPOINT` | Attach to an existing browser: `http://127.0.0.1:PORT` or a `ws://` URL. Starts nothing and never stops that browser. |
 | `--mode headless\|window` | Presentation of the helper (default `headless`). Ignored with `--cdp`. |
 | `--profile DIR` | Profile directory of the helper (default `~/.cache/hermit/profiles/default`). Ignored with `--cdp`. |
 | `--helper PATH` | The `hermit` helper binary. Default: `$HERMIT_HELPER`, next to the executable, then `PATH`. Ignored with `--cdp`. |
+| `--allow-vendor-services` | Keep Chromium's vendor background services enabled; by default the helper contacts no host but the pages' own. See [privacy.md](privacy.md). Ignored with `--cdp`. |
+| `--net-log FILE` | Write Chromium's network log (JSON) to `FILE`, to check what a session contacts. Ignored with `--cdp`. |
 
 ### Browser lifecycle
 
@@ -44,9 +51,16 @@ The helper is started **lazily, on the first `tools/call`**. `initialize`,
 only lists tools never pays for a browser. If starting or connecting fails, the
 call returns an `isError` result and the next call tries again.
 
-The helper is shut down (and killed if it does not exit in time) when stdin
-reaches end of file, when SIGINT or SIGTERM arrives, or when the HTTP server
-stops. With `--cdp` nothing is started and nothing is stopped.
+On exit (stdin reaches end of file, SIGINT or SIGTERM arrives, or the HTTP
+server stops) the server first **closes the tabs it opened**: those made by
+`tab_open`, by `browser.open` in a `run` script, and the blank tab made when a
+browser had none. Then it shuts the helper down (and kills it if it does not
+exit in time). Tabs the server did not open are never closed: with `--cdp` the
+tabs that were already open in your browser, and tabs a page opened by itself,
+stay as they were, and the browser keeps running.
+
+All HTTP clients share one browser session and its tabs; per-client isolation
+is not provided.
 
 ### Transports
 
@@ -86,42 +100,134 @@ are results with `isError: true`, not JSON-RPC errors.
 ## Tools
 
 Exactly the tools of `hermit-agent`; see [agent.md](agent.md) for their
-behaviour. Every page tool also takes an optional `tab`.
+behaviour. Every page tool also takes an optional `tab`, and every action tool
+takes `diff` (`full`, `summary` or `none`).
 
 | Tool | Arguments |
 | --- | --- |
 | `snapshot` | `interactive?` (default true), `max_depth?` |
+| `grep` | `pattern`, `over?` (`snapshot` or `text`), `limit?` |
+| `read` | `format?` (`text`, `markdown`, `links`), `selector?`, `max_chars?` |
+| `evaluate` | `js` |
 | `navigate` | `url` |
-| `click`, `hover` | `ref` |
+| `click` | `ref`, or `x` and `y` |
+| `hover` | `ref` |
 | `type` | `text`, `ref?` |
 | `fill` | `ref`, `text` |
 | `select` | `ref`, `value` |
+| `check` | `ref`, `checked?` |
 | `press` | `key`, `modifiers?[]`, `ref?` |
 | `scroll` | `ref?`, `direction?`, `amount?` |
+| `drag` | `from`, `to` |
+| `upload` | `ref`, `paths[]` |
 | `wait_for` | `text?` / `selector?` / `ref?`, `gone?`, `timeout_ms?` |
 | `tab_open` | `url?` |
 | `tab_close` | `id` |
 | `tab_list` | none |
 | `screenshot` | `full_page?` |
+| `pdf` | `path?` |
 | `run` | `script`, `timeout_ms?` (a whole task in one call) |
 | `read_output` | `id`, `offset?`, `limit?` |
 
+### Tool profiles
+
+`--tools full` (the default) lists all 23 tools; `--tools run` lists
+`run` and `read_output` only. The sizes of the two `tools/list` results are in
+the [benchmark](#benchmark). A model that works through `run` scripts needs
+nothing else: every tool is also a method of `page` in the sandbox, and the
+`run` description documents all of them. Calling a tool that the profile did
+not list still works.
+
 ## Client configuration
 
-stdio (Claude Desktop / Claude Code style `mcpServers`):
+Replace `/path/to/hermit/build/debug` with the directory holding the
+`hermit-mcp` and `hermit` binaries (`make build`, or an installed copy). The
+helper is found next to the `hermit-mcp` executable, so `--helper` is only
+needed when they are apart. Add `--tools run` to any `args` list below for the
+single-tool surface, and `--mode window` to watch the browser.
+
+**Claude Code**
+
+```
+claude mcp add hermit -- /path/to/hermit/build/debug/hermit-mcp
+```
+
+or a project `.mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "hermit": {
       "command": "/path/to/hermit/build/debug/hermit-mcp",
-      "args": ["--helper", "/path/to/hermit/build/debug/hermit"]
+      "args": []
     }
   }
 }
 ```
 
-Attach to a Chrome you started with `--remote-debugging-port=9222`:
+**Claude Desktop** (`claude_desktop_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "hermit": {
+      "command": "/path/to/hermit/build/debug/hermit-mcp",
+      "args": ["--tools", "run"]
+    }
+  }
+}
+```
+
+**Cursor** (`~/.cursor/mcp.json` or `.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "hermit": {
+      "command": "/path/to/hermit/build/debug/hermit-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+**VS Code** (`.vscode/mcp.json`)
+
+```json
+{
+  "servers": {
+    "hermit": {
+      "type": "stdio",
+      "command": "/path/to/hermit/build/debug/hermit-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+**Codex CLI** (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.hermit]
+command = "/path/to/hermit/build/debug/hermit-mcp"
+args = []
+```
+
+**Gemini CLI** (`~/.gemini/settings.json`)
+
+```json
+{
+  "mcpServers": {
+    "hermit": {
+      "command": "/path/to/hermit/build/debug/hermit-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+**Attach to a browser you started** with `--remote-debugging-port=9222`; the
+server opens its own tabs and closes only those on exit:
 
 ```json
 {
@@ -134,7 +240,10 @@ Attach to a Chrome you started with `--remote-debugging-port=9222`:
 }
 ```
 
-HTTP: start `hermit-mcp --http 8808`, then point the client at the URL:
+**HTTP**: start `hermit-mcp --http 8808`, then point a client that supports
+Streamable HTTP at the URL, for example
+`claude mcp add --transport http hermit http://127.0.0.1:8808/mcp`, or in a
+config file:
 
 ```json
 {
@@ -151,43 +260,67 @@ curl -s http://127.0.0.1:8808/mcp -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-## Benchmark: batching a login
+## Benchmark
 
-`make bench-login` builds the workspace and runs
-`crates/hermit-mcp/examples/login_bench.rs`. For each of 3 runs it starts a
-local fixture server (`tests/fixtures/login.html`: username, password, submit;
-a successful login replaces the form with `Welcome, alice`) and a fresh
-`hermit-mcp` with the real headless helper, then does the same task twice from
-a blank page:
+`make bench` builds the workspace and runs
+`crates/hermit-mcp/examples/login_bench.rs` (`make bench-login` is an alias).
+For each of 3 runs it starts a local fixture server and a fresh `hermit-mcp`
+with the real headless helper and a fresh profile, then measures through MCP
+over stdio. Tokens use the tool layer's estimate, bytes / 3 rounded up. Every
+value is the median of the 3 runs; the table is printed and written to
+`~/.cache/scratch/hermit/bench.txt`.
 
-* **A**: one `run` call whose script navigates, fills both fields, clicks
-  submit, waits for the welcome heading and returns its text.
-* **B**: one call per action, as an agent without batching would: `navigate`
-  (whose response already contains the full snapshot, so no separate
-  `snapshot` is needed), `fill`, `fill`, `click`.
+* **Login task** (`tests/fixtures/login.html`: username, password, submit; a
+  successful login replaces the form with `Welcome, alice`), from a blank page:
+  **A** one `run` call whose script navigates, fills both fields, clicks submit,
+  waits for the welcome heading and returns its text; **B** one call per action
+  (`navigate`, `fill`, `fill`, `click`) with the default diffs; **C** one call
+  per action with `diff: "none"`, which needs a `snapshot` for the refs and a
+  `grep` to confirm the result. *in* tokens are the tool name plus serialized
+  arguments of each call, *out* the response texts; both modes are verified
+  outside the measurement.
+* **Tool definitions**: the size of the whole `tools/list` result under
+  `--tools full` and `--tools run`.
+* **Live pages**: `navigate`, `grep` of one link (`login` on Hacker News,
+  `Cargo` on the Wikipedia article) and `read` as markdown, response tokens
+  and wall milliseconds, from a blank page. Responses are capped inline (see
+  [agent.md](agent.md#inline-caps)), which is why `navigate` and `read` stop
+  near 5 000 tokens. When the two sites cannot be reached the section is
+  replaced by a note and the rest still runs.
+* **Cold start**: from spawning `hermit-mcp` with a fresh profile to the first
+  tool result (`tab_list`), including `initialize` and starting the helper.
 
-A `tab_list` call first starts the lazily launched helper, so start-up time is
-not measured. Both modes are verified, outside the measurement, by a snapshot
-showing `Welcome, alice`. Tokens use the tool layer's estimate, bytes / 3
-rounded up: *in* is the tool name plus serialized arguments of each call,
-*out* the response texts. The table is printed and written to
-`~/.cache/scratch/hermit/login-bench.txt`; values are the median of the 3 runs.
-
-Result on the development machine (debug build):
+Result on the development machine (debug build, busy machine, live pages as
+of 2026-12-19):
 
 ```
-mode                      calls   wall_ms   in_tokens   out_tokens  total_tokens
-A: one run call               1       270         161           44           205
-B: step by step               4       463          45          342           387
+login task (local fixture)
+mode                          calls   wall_ms   in_tokens   out_tokens  total_tokens
+A: one run call                   1       357         161           44           205
+B: step by step                   4       481          45          351           396
+C: step by step, diff none        6       489          77          117           194
+
+tool definitions (tools/list result, tokens = bytes / 3)
+profile                       bytes    tokens
+--tools full                   6113      2038
+--tools run                    1484       495
+
+live pages (tokens of the response, wall ms)
+page                       nav_tok  nav_ms  grep_tok grep_ms  read_tok read_ms
+news.ycombinator.com          3600    1108        13      52      5039       5
+en.wikipedia.org Rust         5090    1424       291     743      5020      34
+
+helper cold start to first tool result (fresh profile): 137 ms
 ```
 
-Batching saves calls, about 47 % of the tokens (the step-by-step responses
-repeat page structure; the script travels once) and about 42 % of the wall
-time: inside a script actions skip the snapshot/diff work and the settle wait
-(100 ms of page quiet) is paid once per read instead of after every action
-(see [agent.md](agent.md)). Before that change the script took ~716 ms against
-~457 ms for the four separate calls. The two modes are each timed on a loaded
-development machine, so absolute values vary between runs.
+Reading the table: batching saves calls and about half of the tokens, because
+the step-by-step responses repeat page structure while the script travels
+once; `diff: "none"` spends one extra `snapshot` to cut the per-action
+responses to a line each. The `run` profile lists the same tools in about a
+quarter of the tokens. Live-page times are dominated by the page itself
+(navigation waits for the load event, then settles); `grep` and `read` work on
+the loaded page. The machine was loaded and the pages change, so absolute
+values vary between runs.
 
 ## Tests
 
@@ -200,7 +333,16 @@ tests that spawn the real binary:
   `--cdp` to a headless `/usr/bin/chromium` started by the test
   (`HERMIT_TEST_BROWSER` overrides), once with the real hermit helper
   (`build/debug/hermit`, or `$HERMIT_HELPER`; `make test` builds it first);
-  plus a screenshot, a tool error, and a browser that cannot be reached.
+  plus a screenshot, a tool error, a browser that cannot be reached, pipelined
+  calls and the `--tools` listings.
+* `tests/sweep.rs`: a correctness sweep of every tool through MCP with the
+  real helper on `tests/fixtures/sweep.html`: click by ref and by coordinates,
+  type, fill, select, check, press, hover, drag, upload, scroll, `wait_for`,
+  `grep`, `read`, `evaluate`, `screenshot`, `pdf`, a download, tabs, `run`,
+  `read_output`, the three diff modes, inline caps with their overflow ids,
+  and a slow page that is still loading.
+* `tests/hygiene.rs`: tabs opened through a server are closed when it exits,
+  and tabs it did not open survive.
 * `tests/http.rs`: `initialize` and `tools/list` over `POST /mcp`, the
   loopback guards and routing.
 
