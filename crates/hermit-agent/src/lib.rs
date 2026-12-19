@@ -22,7 +22,7 @@ pub mod tools;
 
 pub use actions::{ScrollOptions, WaitOptions};
 pub use browser::{Browser, TabInfo};
-pub use diff::Diff;
+pub use diff::{Diff, DiffMode};
 pub use error::{Error, Result};
 pub use page::{Dialog, DialogPolicy, Mark, Outcome, Page};
 pub use sandbox::{RunOptions, RunOutcome, run};

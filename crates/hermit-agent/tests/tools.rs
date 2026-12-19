@@ -201,3 +201,81 @@ async fn diff_is_capped() {
     );
     env.close().await;
 }
+
+/// `diff: "summary"` makes every action response one line; `"none"` leaves
+/// only the outcome and does no snapshot work.
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_modes() {
+    let env = Env::new().await;
+    let tools = ToolSet::from_browser(env.browser.clone(), ToolOptions::default());
+    let url = env.url("login.html");
+    let nav = tools
+        .call("navigate", json!({"url": url, "diff": "summary"}))
+        .await
+        .unwrap();
+    check_tokens(&nav.text, nav.tokens);
+    let body = nav.text.lines().next().unwrap();
+    assert_eq!(nav.text.lines().count(), 2, "{}", nav.text);
+    assert!(body.starts_with("ok: navigated to "), "{body}");
+    assert!(
+        body.contains("; +") && body.contains(" -0 lines; url: "),
+        "{body}"
+    );
+    let snap = tools.call("snapshot", json!({})).await.unwrap();
+    let user = ref_in(&snap.text, "textbox \"Username\"");
+    let submit = ref_in(&snap.text, "button \"Log in\"");
+    let hover = tools
+        .call("hover", json!({"ref": submit, "diff": "summary"}))
+        .await
+        .unwrap();
+    assert!(
+        hover
+            .text
+            .starts_with(&format!("ok: hovered {submit}; no change\n[~")),
+        "{}",
+        hover.text
+    );
+    let fill = tools
+        .call(
+            "fill",
+            json!({"ref": user, "text": "alice", "diff": "none"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fill.text.lines().next().unwrap(),
+        format!("ok: filled {user}")
+    );
+    assert_eq!(fill.text.lines().count(), 2, "{}", fill.text);
+    let pass = ref_in(&snap.text, "textbox \"Password\"");
+    tools
+        .call(
+            "fill",
+            json!({"ref": pass, "text": "secret", "diff": "none"}),
+        )
+        .await
+        .unwrap();
+    let click = tools
+        .call("click", json!({"ref": submit, "diff": "summary"}))
+        .await
+        .unwrap();
+    let line = click.text.lines().next().unwrap();
+    assert!(
+        line.starts_with(&format!("ok: clicked {submit}; +")),
+        "{line}"
+    );
+    assert!(line.ends_with(" lines"), "{line}");
+    let full = tools.call("snapshot", json!({})).await.unwrap();
+    assert!(full.text.contains("Welcome, alice"), "{}", full.text);
+    let bad = tools
+        .call("hover", json!({"ref": submit, "diff": "loud"}))
+        .await;
+    assert!(matches!(bad, Err(Error::InvalidArgument(_))));
+    let run = tools
+        .call("run", json!({"script": "return 1", "diff": "none"}))
+        .await
+        .unwrap();
+    assert_eq!(run.text.lines().next().unwrap(), "result: 1");
+    assert_eq!(run.text.lines().count(), 2, "{}", run.text);
+    env.close().await;
+}

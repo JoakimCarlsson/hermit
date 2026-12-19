@@ -1,5 +1,7 @@
 //! Snapshot diffs: unified-diff-like hunks with three lines of context.
 
+use serde::Deserialize;
+
 use crate::output::{DIFF_INLINE, OutputStore, SNAPSHOT_INLINE};
 use crate::snapshot::Rendered;
 
@@ -8,6 +10,19 @@ pub const CONTEXT: usize = 3;
 
 /// Largest middle section (product of lengths) diffed exactly.
 const MAX_EXACT_CELLS: usize = 16_000_000;
+
+/// How much of the page change an action response carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffMode {
+    /// The diff or the full snapshot (default).
+    #[default]
+    Full,
+    /// One line: counts of added and removed lines, url change, dialogs.
+    Summary,
+    /// No snapshot or diff work beyond settling.
+    None,
+}
 
 /// Result of comparing the page before and after an action.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,16 +33,32 @@ pub enum Diff {
     Hunks(String),
     /// The URL changed; the whole new snapshot.
     Full(String),
+    /// Only the sizes of the change ([`DiffMode::Summary`]).
+    Summary {
+        /// Lines added.
+        added: usize,
+        /// Lines removed.
+        removed: usize,
+    },
+    /// No diff was computed ([`DiffMode::None`]); renders as nothing.
+    Skipped,
 }
 
 impl Diff {
     /// Renders the diff for a response: `no change`, hunks, or the full
-    /// snapshot under a `snapshot:` header.
+    /// snapshot under a `snapshot:` header; a summary as `+A -R lines`;
+    /// nothing for a skipped diff.
     pub fn render(&self) -> String {
         match self {
             Diff::Unchanged => "no change".to_string(),
             Diff::Hunks(h) => format!("diff:\n{h}"),
             Diff::Full(s) => format!("snapshot:\n{s}"),
+            Diff::Summary {
+                added: 0,
+                removed: 0,
+            } => "no change".to_string(),
+            Diff::Summary { added, removed } => format!("+{added} -{removed} lines"),
+            Diff::Skipped => String::new(),
         }
     }
 
@@ -36,9 +67,30 @@ impl Diff {
     /// stored whole in `store` (see [`OutputStore::cap`]).
     pub fn render_capped(&self, store: &OutputStore) -> String {
         match self {
-            Diff::Unchanged => self.render(),
             Diff::Hunks(h) => format!("diff:\n{}", store.cap(h, DIFF_INLINE)),
             Diff::Full(s) => format!("snapshot:\n{}", store.cap(s, SNAPSHOT_INLINE)),
+            other => other.render(),
+        }
+    }
+
+    /// Condenses a diff into [`Diff::Summary`] counts; `old_lines` and
+    /// `new_lines` are the sizes of the two snapshots, used when the whole
+    /// snapshot changed. An unchanged diff becomes a zero summary.
+    pub fn summarize(self, old_lines: usize, new_lines: usize) -> Diff {
+        match self {
+            Diff::Hunks(h) => Diff::Summary {
+                added: h.lines().filter(|l| l.starts_with('+')).count(),
+                removed: h.lines().filter(|l| l.starts_with('-')).count(),
+            },
+            Diff::Full(_) => Diff::Summary {
+                added: new_lines,
+                removed: old_lines,
+            },
+            Diff::Unchanged => Diff::Summary {
+                added: 0,
+                removed: 0,
+            },
+            other => other,
         }
     }
 }
@@ -317,5 +369,20 @@ mod tests {
             Diff::Hunks(h) => assert!(h.contains("+- text \"new\" [ref=e2]")),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// Summaries count added and removed lines of hunks, whole snapshots on
+    /// a URL change, and render as one phrase.
+    #[test]
+    fn summaries() {
+        let hunks = Diff::Hunks("@@ -1,2 +1,3 @@\n a\n+b\n+c\n-d".into());
+        let summary = hunks.summarize(0, 0);
+        assert_eq!(summary.render(), "+2 -1 lines");
+        assert_eq!(
+            Diff::Full("x".into()).summarize(4, 9).render(),
+            "+9 -4 lines"
+        );
+        assert_eq!(Diff::Unchanged.summarize(1, 1).render(), "no change");
+        assert_eq!(Diff::Skipped.render(), "");
     }
 }

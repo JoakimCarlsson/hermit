@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::cdp::{Cdp, Event, lock};
-use crate::diff::{self, Diff};
+use crate::diff::{self, Diff, DiffMode};
 use crate::error::{Error, Result};
 use crate::output::OutputStore;
 use crate::refs::{RefEntry, RefTable, format_ref, parse_ref};
@@ -55,6 +55,22 @@ pub struct Dialog {
     pub accepted: bool,
 }
 
+impl Dialog {
+    /// The response line of the dialog: `dialog: alert "msg" -> accepted`.
+    pub fn line(&self) -> String {
+        format!(
+            "dialog: {} {:?} -> {}",
+            self.kind,
+            self.message,
+            if self.accepted {
+                "accepted"
+            } else {
+                "dismissed"
+            }
+        )
+    }
+}
+
 /// The result of an action: what happened and how the page changed.
 #[derive(Clone, Debug)]
 pub struct Outcome {
@@ -89,21 +105,21 @@ impl Outcome {
     }
 
     /// Joins the message, url, dialog lines and an already rendered diff.
+    /// A summary diff makes the whole response one line.
     fn render_with(&self, diff: String) -> String {
-        let mut out = vec![format!("ok: {}", self.message)];
+        let mut parts = vec![format!("ok: {}", self.message)];
         if self.url_changed {
-            out.push(format!("url: {}", self.url));
+            parts.push(format!("url: {}", self.url));
         }
-        for d in &self.dialogs {
-            out.push(format!(
-                "dialog: {} {:?} -> {}",
-                d.kind,
-                d.message,
-                if d.accepted { "accepted" } else { "dismissed" }
-            ));
+        parts.extend(self.dialogs.iter().map(Dialog::line));
+        if matches!(self.diff, Diff::Summary { .. }) {
+            parts.insert(1, diff);
+            return parts.join("; ");
         }
-        out.push(diff);
-        out.join("\n")
+        if !diff.is_empty() {
+            parts.push(diff);
+        }
+        parts.join("\n")
     }
 }
 
@@ -176,6 +192,8 @@ pub struct Page {
     pub(crate) inner: Arc<PageInner>,
     /// Whether actions skip snapshot and diff (see [`Page::quick`]).
     pub(crate) quick: bool,
+    /// How much of the page change action responses carry.
+    pub(crate) diff: DiffMode,
 }
 
 /// A frame as reported by `Page.getFrameTree`.
@@ -309,6 +327,7 @@ impl Page {
         let page = Page {
             inner,
             quick: false,
+            diff: DiffMode::Full,
         };
         page.call("Page.enable", json!({})).await?;
         page.call("DOM.enable", json!({})).await?;
@@ -629,6 +648,18 @@ impl Page {
                 capped: false,
             },
         };
+        if self.diff == DiffMode::None {
+            let dialogs = std::mem::take(&mut lock(&self.inner.state).dialogs);
+            return Ok(Outcome {
+                message,
+                url: String::new(),
+                url_changed: false,
+                dialogs,
+                diff: Diff::Skipped,
+                settle_ms: settled.waited_ms,
+                settle_capped: settled.capped,
+            });
+        }
         let opts = match &mark.last {
             Some(l) => l.opts,
             None => lock(&self.inner.state).view,
@@ -637,6 +668,12 @@ impl Page {
         let (diff, url_changed) = match &mark.last {
             None => (Diff::Full(new.text()), true),
             Some(old) => (diff::compute(old, &new, target), old.url != new.url),
+        };
+        let diff = if self.diff == DiffMode::Summary {
+            let old_lines = mark.last.as_ref().map_or(0, |o| o.lines.len());
+            diff.summarize(old_lines, new.lines.len())
+        } else {
+            diff
         };
         let dialogs = std::mem::take(&mut lock(&self.inner.state).dialogs);
         Ok(Outcome {
@@ -650,6 +687,16 @@ impl Page {
         })
     }
 
+    /// A handle to the same tab whose responses carry `mode` of the page
+    /// change: the diff (default), a one-line summary, or nothing.
+    pub fn with_diff(&self, mode: DiffMode) -> Page {
+        Page {
+            inner: self.inner.clone(),
+            quick: self.quick,
+            diff: mode,
+        }
+    }
+
     /// A handle to the same tab whose actions skip the snapshot and diff and
     /// defer their settle wait (used inside the `run` sandbox).
     ///
@@ -660,6 +707,7 @@ impl Page {
         Page {
             inner: self.inner.clone(),
             quick: true,
+            diff: self.diff,
         }
     }
 

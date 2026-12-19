@@ -17,9 +17,10 @@ use serde_json::{Value, json};
 use crate::actions::{ScrollOptions, WaitOptions};
 use crate::browser::Browser;
 use crate::cdp::lock;
+use crate::diff::DiffMode;
 use crate::error::{Error, Result};
 use crate::output::OutputStore;
-use crate::page::{Mark, Outcome};
+use crate::page::{Dialog, Mark, Outcome};
 use crate::snapshot::SnapshotOptions;
 
 /// Heap limit of the sandbox runtime in bytes (64 MiB).
@@ -85,14 +86,17 @@ pub struct RunOptions {
     pub budget: Duration,
     /// JS heap limit in bytes.
     pub memory_limit: usize,
+    /// How much of the final page change the response carries.
+    pub diff: DiffMode,
 }
 
 impl Default for RunOptions {
-    /// 30 s budget and a 64 MiB heap.
+    /// 30 s budget, a 64 MiB heap and the full final diff.
     fn default() -> Self {
         Self {
             budget: DEFAULT_BUDGET,
             memory_limit: MEMORY_LIMIT,
+            diff: DiffMode::Full,
         }
     }
 }
@@ -140,15 +144,11 @@ impl RunOutcome {
             if o.url_changed {
                 out.push(format!("url: {}", o.url));
             }
-            for d in &o.dialogs {
-                out.push(format!(
-                    "dialog: {} {:?} -> {}",
-                    d.kind,
-                    d.message,
-                    if d.accepted { "accepted" } else { "dismissed" }
-                ));
+            out.extend(o.dialogs.iter().map(Dialog::line));
+            let text = diff(o);
+            if !text.is_empty() {
+                out.push(text);
             }
-            out.push(diff(o));
         }
         out.join("\n")
     }
@@ -420,7 +420,7 @@ pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<Ru
         ),
         Err(e) => (None, Some(e)),
     };
-    let outcome = final_outcome(browser, &mark, &start_tab).await;
+    let outcome = final_outcome(browser, &mark, &start_tab, opts.diff).await;
     let logs = lock(&logs).clone();
     Ok(RunOutcome {
         value,
@@ -433,8 +433,13 @@ pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<Ru
 
 /// Settles and diffs the active page against the pre-script mark; when the
 /// active tab changed, returns a full snapshot of the new tab.
-async fn final_outcome(browser: &Browser, mark: &Mark, start_tab: &str) -> Option<Outcome> {
-    let page = browser.active().await.ok()?;
+async fn final_outcome(
+    browser: &Browser,
+    mark: &Mark,
+    start_tab: &str,
+    mode: DiffMode,
+) -> Option<Outcome> {
+    let page = browser.active().await.ok()?.with_diff(mode);
     let base = if page.id() == start_tab {
         mark.clone()
     } else {

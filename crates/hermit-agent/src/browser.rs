@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cdp::{Cdp, lock};
+use crate::diff::DiffMode;
 use crate::error::{Error, Result};
 use crate::page::{Outcome, Page};
 
@@ -216,9 +217,18 @@ impl Browser {
     /// # Errors
     /// Fails when the tab cannot be created or the navigation fails.
     pub async fn open(&self, url: &str) -> Result<(Page, Outcome)> {
+        self.open_with(url, DiffMode::Full).await
+    }
+
+    /// Like [`Browser::open`] with the response carrying `mode` of the page
+    /// change.
+    ///
+    /// # Errors
+    /// Fails when the tab cannot be created or the navigation fails.
+    pub async fn open_with(&self, url: &str, mode: DiffMode) -> Result<(Page, Outcome)> {
         let page = self.new_active_tab().await?;
         let target = if url.is_empty() { "about:blank" } else { url };
-        let outcome = page.navigate(target).await?;
+        let outcome = page.with_diff(mode).navigate(target).await?;
         Ok((page, outcome))
     }
 

@@ -17,13 +17,21 @@ use serde_json::{Value, json};
 
 use crate::actions::{ScrollOptions, WaitOptions};
 use crate::browser::Browser;
+use crate::diff::DiffMode;
 use crate::error::{Error, Result};
 use crate::output::{INLINE_LIMIT, OutputStore, SNAPSHOT_INLINE};
+use crate::page::Page;
 use crate::sandbox::{self, RunOptions};
 use crate::snapshot::SnapshotOptions;
 
 /// Longest script budget a caller may request, in milliseconds.
 const MAX_RUN_MS: u64 = 600_000;
+
+/// Tools whose responses carry a page change and so accept `diff`.
+const DIFF_TOOLS: &[&str] = &[
+    "navigate", "click", "hover", "type", "fill", "select", "press", "scroll", "wait_for",
+    "tab_open", "run",
+];
 
 /// Definition of one tool for a tool-listing transport.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +121,16 @@ fn default_true() -> bool {
     true
 }
 
+/// Arguments every page tool accepts.
+#[derive(Deserialize, Default)]
+struct Common {
+    /// Tab id, the active tab when absent.
+    tab: Option<String>,
+    /// How much of the page change the response carries.
+    #[serde(default)]
+    diff: DiffMode,
+}
+
 /// Arguments of `snapshot`.
 #[derive(Deserialize)]
 struct SnapshotArgs {
@@ -130,8 +148,9 @@ struct SnapshotArgs {
 struct NavigateArgs {
     /// Target URL.
     url: String,
-    /// Tab id.
-    tab: Option<String>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
 }
 
 /// Arguments of `click` and `hover`.
@@ -140,8 +159,9 @@ struct RefArgs {
     /// Element ref.
     #[serde(rename = "ref")]
     reference: String,
-    /// Tab id.
-    tab: Option<String>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
 }
 
 /// Arguments of `type`.
@@ -152,8 +172,9 @@ struct TypeArgs {
     reference: Option<String>,
     /// Text to type.
     text: String,
-    /// Tab id.
-    tab: Option<String>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
 }
 
 /// Arguments of `fill` and `select`.
@@ -165,8 +186,9 @@ struct ValueArgs {
     /// Text (fill) or option value/label (select).
     #[serde(alias = "text")]
     value: String,
-    /// Tab id.
-    tab: Option<String>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
 }
 
 /// Arguments of `press`.
@@ -180,8 +202,9 @@ struct PressArgs {
     /// Element to focus first.
     #[serde(rename = "ref")]
     reference: Option<String>,
-    /// Tab id.
-    tab: Option<String>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
 }
 
 /// Arguments of `scroll`.
@@ -194,8 +217,9 @@ struct ScrollArgs {
     direction: Option<String>,
     /// Pixels.
     amount: Option<f64>,
-    /// Tab id.
-    tab: Option<String>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
 }
 
 /// Arguments of `wait_for`.
@@ -213,8 +237,9 @@ struct WaitArgs {
     gone: bool,
     /// Timeout in milliseconds.
     timeout_ms: Option<u64>,
-    /// Tab id.
-    tab: Option<String>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
 }
 
 /// Arguments of `tab_open`.
@@ -222,6 +247,9 @@ struct WaitArgs {
 struct TabOpenArgs {
     /// URL to open, blank when absent.
     url: Option<String>,
+    /// How much of the page change the response carries.
+    #[serde(default)]
+    diff: DiffMode,
 }
 
 /// Arguments of `tab_close`.
@@ -248,6 +276,9 @@ struct RunArgs {
     script: String,
     /// Wall-clock budget in milliseconds.
     timeout_ms: Option<u64>,
+    /// How much of the final page change the response carries.
+    #[serde(default)]
+    diff: DiffMode,
 }
 
 /// Arguments of `read_output`.
@@ -312,7 +343,7 @@ impl ToolSet {
     pub fn definitions() -> Vec<ToolDef> {
         let tab = ("tab", "string", "tab id (default active)");
         let r = ("ref", "string", "element ref like e5");
-        vec![
+        let mut defs = vec![
             def(
                 "snapshot",
                 "Accessibility snapshot of the page: lines `- role \"name\" [ref=eN]`.",
@@ -442,7 +473,14 @@ impl ToolSet {
                     &["id"],
                 ),
             ),
-        ]
+        ];
+        for d in &mut defs {
+            if DIFF_TOOLS.contains(&d.name.as_str()) {
+                d.input_schema["properties"]["diff"] =
+                    json!({"type": "string", "enum": ["full", "summary", "none"]});
+            }
+        }
+        defs
     }
 
     /// Calls a tool by name with a JSON arguments object.
@@ -472,50 +510,50 @@ impl ToolSet {
             }
             "navigate" => {
                 let a: NavigateArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.navigate(&a.url).await?.render_capped(&self.store)
             }
             "click" => {
                 let a: RefArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.click(&a.reference).await?.render_capped(&self.store)
             }
             "hover" => {
                 let a: RefArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.hover(&a.reference).await?.render_capped(&self.store)
             }
             "type" => {
                 let a: TypeArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.type_text(a.reference.as_deref(), &a.text)
                     .await?
                     .render_capped(&self.store)
             }
             "fill" => {
                 let a: ValueArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.fill(&a.reference, &a.value)
                     .await?
                     .render_capped(&self.store)
             }
             "select" => {
                 let a: ValueArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.select(&a.reference, &a.value)
                     .await?
                     .render_capped(&self.store)
             }
             "press" => {
                 let a: PressArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.press(&a.key, &a.modifiers, a.reference.as_deref())
                     .await?
                     .render_capped(&self.store)
             }
             "scroll" => {
                 let a: ScrollArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.scroll(&ScrollOptions {
                     reference: a.reference,
                     direction: a.direction,
@@ -526,7 +564,7 @@ impl ToolSet {
             }
             "wait_for" => {
                 let a: WaitArgs = parse(args)?;
-                let page = self.browser.page(a.tab.as_deref()).await?;
+                let page = self.page_for(&a.common).await?;
                 page.wait_for(&WaitOptions {
                     text: a.text,
                     selector: a.selector,
@@ -539,7 +577,10 @@ impl ToolSet {
             }
             "tab_open" => {
                 let a: TabOpenArgs = parse(args)?;
-                let (page, outcome) = self.browser.open(a.url.as_deref().unwrap_or("")).await?;
+                let (page, outcome) = self
+                    .browser
+                    .open_with(a.url.as_deref().unwrap_or(""), a.diff)
+                    .await?;
                 format!("tab: {}\n{}", page.id(), outcome.render_capped(&self.store))
             }
             "tab_close" => {
@@ -576,7 +617,10 @@ impl ToolSet {
             }
             "run" => {
                 let a: RunArgs = parse(args)?;
-                let mut opts = RunOptions::default();
+                let mut opts = RunOptions {
+                    diff: a.diff,
+                    ..RunOptions::default()
+                };
                 if let Some(ms) = a.timeout_ms {
                     opts.budget = Duration::from_millis(ms.min(MAX_RUN_MS));
                 }
@@ -603,6 +647,19 @@ impl ToolSet {
             }
         };
         Ok(self.respond_stored(body, image))
+    }
+
+    /// The page of the `tab` argument (the active tab when absent) with the
+    /// requested diff mode.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] for an unknown tab.
+    async fn page_for(&self, common: &Common) -> Result<Page> {
+        Ok(self
+            .browser
+            .page(common.tab.as_deref())
+            .await?
+            .with_diff(common.diff))
     }
 
     /// Stores oversized text (replacing it by id and preview) and adds the
