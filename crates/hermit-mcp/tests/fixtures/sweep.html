@@ -1,0 +1,72 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Sweep</title>
+<style>
+body { margin: 0; font: 16px sans-serif; }
+#pad { position: absolute; left: 400px; top: 120px; width: 120px; height: 120px; background: #cde; }
+#src, #dst { display: inline-block; width: 90px; height: 40px; margin: 8px; border: 1px solid #333; }
+#spacer { height: 1600px; }
+</style></head>
+<body>
+<main>
+<h1>Sweep</h1>
+<p><a href="/login.html">Go to login</a> <a href="/sweep.html#end">Jump to end</a></p>
+<button id="count" onclick="document.getElementById('counted').textContent = 'Count ' + (++window.n)">Count</button>
+<p id="counted" role="status">Count 0</p>
+<label for="name">Name</label><input id="name" type="text" autocomplete="off">
+<p id="echo" role="status">Echo:</p>
+<label for="color">Color</label>
+<select id="color"><option value="red">Red</option><option value="green">Green</option><option value="blue">Blue</option></select>
+<p id="picked" role="status">Picked: none</p>
+<label><input id="agree" type="checkbox"> Agree</label>
+<p id="agreed" role="status">Agreed: no</p>
+<div id="hov" tabindex="0">Hover me</div>
+<p id="hovered" role="status">Hovered: no</p>
+<label for="keys">Keys</label><input id="keys" type="text" autocomplete="off">
+<p id="keylog" role="status">Keys:</p>
+<div id="src">Drag me</div><div id="dst">Drop here</div>
+<p id="dropped" role="status">Dropped: no</p>
+<label for="file">File</label><input id="file" type="file">
+<p id="filed" role="status">File: none</p>
+<a id="dl" href="/note.txt" download="note.txt">Download note</a>
+<div id="pad" aria-label="Pad"></div>
+<p id="padout" role="status">Pad: none</p>
+<p id="later-slot"></p>
+<button id="vanish" onclick="setTimeout(() => this.remove(), 200)">Vanish</button>
+<ul id="items"></ul>
+<div id="spacer"></div>
+<h2 id="end">The end</h2>
+<button id="bottom" onclick="document.getElementById('bottomed').textContent = 'Bottom clicked'">Bottom</button>
+<p id="bottomed" role="status">Bottom: no</p>
+</main>
+<script>
+window.n = 0;
+const $ = (id) => document.getElementById(id);
+$('name').addEventListener('input', () => { $('echo').textContent = 'Echo: ' + $('name').value; });
+$('color').addEventListener('change', () => { $('picked').textContent = 'Picked: ' + $('color').value; });
+$('agree').addEventListener('change', () => { $('agreed').textContent = 'Agreed: ' + ($('agree').checked ? 'yes' : 'no'); });
+$('hov').addEventListener('mouseover', () => { $('hovered').textContent = 'Hovered: yes'; });
+$('keys').addEventListener('keydown', (e) => {
+  const mods = ['ctrl', 'shift', 'alt', 'meta'].filter((m) => e[m + 'Key']).join('+');
+  $('keylog').textContent += ' ' + (mods ? mods + '+' : '') + e.key;
+});
+let down = false;
+$('src').addEventListener('mousedown', () => { down = true; });
+document.addEventListener('mouseup', (e) => {
+  if (down && e.target === $('dst')) { $('dropped').textContent = 'Dropped: yes'; }
+  down = false;
+});
+$('file').addEventListener('change', () => {
+  $('filed').textContent = 'File: ' + Array.from($('file').files).map((f) => f.name).join(',');
+});
+$('pad').addEventListener('click', (e) => { $('padout').textContent = 'Pad: ' + e.clientX + ',' + e.clientY; });
+setTimeout(() => { $('later-slot').textContent = 'Loaded later'; }, 400);
+for (let i = 0; i < 700; i++) {
+  const li = document.createElement('li');
+  const a = document.createElement('a');
+  a.href = '/item/' + i;
+  a.textContent = 'Item number ' + i;
+  li.appendChild(a);
+  $('items').appendChild(li);
+}
+</script>
+</body></html>
