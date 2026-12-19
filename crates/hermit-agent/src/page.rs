@@ -782,10 +782,7 @@ impl Page {
     /// Records that a settle wait is owed, to be paid by the next read.
     pub(crate) fn defer_settle(&self, kind: SettleKind) {
         let mut pending = lock(&self.inner.pending);
-        let kind = match *pending {
-            Some((SettleKind::Navigation, _)) => SettleKind::Navigation,
-            _ => kind,
-        };
+        let kind = pending.map_or(kind, |(old, _)| old.max(kind));
         *pending = Some((kind, Instant::now()));
     }
 

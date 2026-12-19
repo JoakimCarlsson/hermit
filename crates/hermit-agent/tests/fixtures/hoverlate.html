@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Hover late</title></head>
+<body>
+<h1>Hover late</h1>
+<button id="target" onmouseover="setTimeout(() => { if (document.getElementById('tip')) return; const b = document.createElement('button'); b.id = 'tip'; b.textContent = 'Tooltip action'; document.body.appendChild(b); setTimeout(() => { const c = document.createElement('button'); c.textContent = 'Second action'; document.body.appendChild(c); }, 50); }, 10)">Hover me</button>
+<div style="height: 3000px">tall</div>
+</body></html>

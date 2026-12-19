@@ -21,12 +21,19 @@ pub const ACTION_CAP_MS: u64 = 600;
 /// Longest settle wait after a navigation, in milliseconds.
 pub const NAVIGATION_CAP_MS: u64 = 1500;
 
+/// Milliseconds after which a pointer move or scroll that mutated nothing
+/// counts as settled.
+pub const LIGHT_QUIET_MS: u64 = 30;
+
 /// Script installed in every document: records the last mutation time.
 pub const INSTALL_JS: &str = "(() => { if (window.__hermit) return; const s = { last: performance.now() }; window.__hermit = s; const obs = new MutationObserver(() => { s.last = performance.now(); }); obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); })()";
 
 /// Which cap applies to a settle wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettleKind {
+    /// After a pointer move or scroll: capped at [`ACTION_CAP_MS`], and over
+    /// after [`LIGHT_QUIET_MS`] when nothing in the page mutated.
+    Light,
     /// After a click, key press or similar: capped at [`ACTION_CAP_MS`].
     Action,
     /// After a navigation: capped at [`NAVIGATION_CAP_MS`].
@@ -37,8 +44,31 @@ impl SettleKind {
     /// The cap of this kind in milliseconds.
     pub fn cap_ms(self) -> u64 {
         match self {
-            SettleKind::Action => ACTION_CAP_MS,
+            SettleKind::Light | SettleKind::Action => ACTION_CAP_MS,
             SettleKind::Navigation => NAVIGATION_CAP_MS,
+        }
+    }
+
+    /// Milliseconds after which a page that did not mutate counts as settled
+    /// (0: the regular quiet time always applies).
+    pub fn fast_ms(self) -> u64 {
+        match self {
+            SettleKind::Light => LIGHT_QUIET_MS,
+            SettleKind::Action | SettleKind::Navigation => 0,
+        }
+    }
+
+    /// The kind that covers both `self` and `other`: the longer wait wins.
+    pub fn max(self, other: SettleKind) -> SettleKind {
+        let rank = |k: SettleKind| match k {
+            SettleKind::Light => 0,
+            SettleKind::Action => 1,
+            SettleKind::Navigation => 2,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
         }
     }
 }
@@ -57,10 +87,13 @@ pub struct Settled {
 ///
 /// The page counts as active until `since` ms before the wait starts (the end
 /// of the action), so the wait ends `quiet` ms after the later of the last
-/// mutation and the action, never at a coarser poll boundary.
-fn wait_script(quiet: u64, cap: u64, since: u64) -> String {
+/// mutation and the action, never at a coarser poll boundary. With `fast`
+/// above zero the wait also ends `fast` ms after the action when no mutation
+/// happened since the action ended; any later mutation falls back to the
+/// `quiet` rule.
+fn wait_script(quiet: u64, cap: u64, since: u64, fast: u64) -> String {
     format!(
-        "new Promise(res => {{ const s = window.__hermit; const t0 = performance.now(); if (!s) {{ setTimeout(() => res({{capped: false}}), {quiet}); return; }} s.last = Math.max(s.last, t0 - {since}); const tick = () => {{ const n = performance.now(); const idle = n - s.last; const el = n - t0; if (idle >= {quiet}) res({{capped: false}}); else if (el >= {cap}) res({{capped: true}}); else setTimeout(tick, Math.max(1, Math.min({quiet} - idle, {cap} - el))); }}; setTimeout(tick, Math.max(0, {quiet} - (t0 - s.last))); }})"
+        "new Promise(res => {{ const s = window.__hermit; const t0 = performance.now(); if (!s) {{ setTimeout(() => res({{capped: false}}), {quiet}); return; }} const end = t0 - {since}; s.last = Math.max(s.last, end); const tick = () => {{ const n = performance.now(); const idle = n - s.last; const el = n - t0; if (idle >= {quiet}) res({{capped: false}}); else if (el >= {cap}) res({{capped: true}}); else setTimeout(tick, Math.max(1, Math.min({quiet} - idle, {cap} - el))); }}; if ({fast} > 0) {{ setTimeout(() => {{ if (s.last > end) tick(); else res({{capped: false}}); }}, Math.max(0, {fast} - {since})); return; }} setTimeout(tick, Math.max(0, {quiet} - (t0 - s.last))); }})"
     )
 }
 
@@ -98,7 +131,7 @@ impl Page {
             let remaining = cap - elapsed;
             let run = tokio::time::timeout(
                 Duration::from_millis(remaining + 100),
-                self.eval(&wait_script(QUIET_MS, remaining, since_ms)),
+                self.eval(&wait_script(QUIET_MS, remaining, since_ms, kind.fast_ms())),
             )
             .await;
             match run {
@@ -124,12 +157,23 @@ mod tests {
     fn caps() {
         assert_eq!(SettleKind::Action.cap_ms(), 600);
         assert_eq!(SettleKind::Navigation.cap_ms(), 1500);
+        assert_eq!(SettleKind::Light.cap_ms(), 600);
+        assert_eq!(SettleKind::Light.fast_ms(), 30);
+        assert_eq!(SettleKind::Action.fast_ms(), 0);
+        assert_eq!(
+            SettleKind::Light.max(SettleKind::Action),
+            SettleKind::Action
+        );
+        assert_eq!(
+            SettleKind::Navigation.max(SettleKind::Light),
+            SettleKind::Navigation
+        );
     }
 
     /// The wait script embeds both timings.
     #[test]
     fn script_embeds_timings() {
-        let s = wait_script(100, 600, 0);
+        let s = wait_script(100, 600, 0, 30);
         assert!(s.contains("idle >= 100") && s.contains("el >= 600"));
     }
 }

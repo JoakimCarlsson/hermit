@@ -19,7 +19,7 @@ async fn quiet_page_settles_in_about_100ms() {
     let snap = env.page.snapshot(full()).await.unwrap().text();
     let go = ref_in(&snap, "button \"Go\"");
     let started = Instant::now();
-    let outcome = env.page.hover(&go).await.unwrap();
+    let outcome = env.page.click(&go).await.unwrap();
     assert!(!outcome.settle_capped);
     assert!(
         (95..=500).contains(&outcome.settle_ms),
@@ -27,6 +27,52 @@ async fn quiet_page_settles_in_about_100ms() {
         outcome.settle_ms
     );
     assert!(started.elapsed() < Duration::from_millis(1200));
+    env.close().await;
+}
+
+/// A hover or scroll that changes nothing settles in about 30 ms, while a
+/// click on the same page still waits the full quiet time.
+#[tokio::test(flavor = "multi_thread")]
+async fn pointer_and_scroll_settle_fast_when_nothing_mutates() {
+    let env = Env::at("basic.html").await;
+    let snap = env.page.snapshot(full()).await.unwrap().text();
+    let go = ref_in(&snap, "button \"Go\"");
+    let hover = env.page.hover(&go).await.unwrap();
+    assert!((25..=95).contains(&hover.settle_ms), "{}", hover.settle_ms);
+    let scroll = env
+        .page
+        .scroll(&hermit_agent::ScrollOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        (25..=95).contains(&scroll.settle_ms),
+        "{}",
+        scroll.settle_ms
+    );
+    let click = env.page.click(&go).await.unwrap();
+    assert!(click.settle_ms >= 95, "{}", click.settle_ms);
+    env.close().await;
+}
+
+/// A hover that mutates the page shortly afterwards falls back to the
+/// regular quiet rule, so the response shows the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn hover_that_mutates_is_waited_for() {
+    let env = Env::at("hoverlate.html").await;
+    let snap = env
+        .page
+        .snapshot(SnapshotOptions {
+            interactive: true,
+            max_depth: None,
+        })
+        .await
+        .unwrap()
+        .text();
+    let target = ref_in(&snap, "button \"Hover me\"");
+    let outcome = env.page.hover(&target).await.unwrap();
+    let text = outcome.render();
+    assert!(text.contains("Tooltip action"), "{text}");
+    assert!(text.contains("Second action"), "{text}");
     env.close().await;
 }
 
@@ -148,7 +194,7 @@ async fn quick_actions_defer_settle() {
     assert!(env.page.settle_pending());
     env.page.flush_settle().await;
     assert!(!env.page.settle_pending());
-    let full = env.page.hover(&go).await.unwrap();
+    let full = env.page.click(&go).await.unwrap();
     assert!(!env.page.settle_pending());
     assert!(full.settle_ms >= 95);
     env.close().await;

@@ -45,7 +45,7 @@ const DETECT_JS: &str = r#"(() => {
     if (!label) continue;
     out.push(el, label);
   }
-  return out;
+  return out.length ? out : undefined;
 })()"#;
 
 impl Page {
@@ -53,32 +53,27 @@ impl Page {
     /// returns `(backend node id, label)` pairs in document order. Failures
     /// (a page that is navigating, say) yield no elements.
     pub(crate) async fn clickables(&self) -> Vec<(i64, String)> {
-        let found = self.detect_clickables().await.unwrap_or_default();
+        let evaluated = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": DETECT_JS, "returnByValue": false, "objectGroup": GROUP}),
+            )
+            .await;
+        let Ok(r) = evaluated else {
+            return Vec::new();
+        };
+        let Some(array) = r["result"]["objectId"].as_str() else {
+            return Vec::new();
+        };
+        let found = self.describe_clickables(array).await.unwrap_or_default();
         let _ = self
             .call("Runtime.releaseObjectGroup", json!({"objectGroup": GROUP}))
             .await;
         found
     }
 
-    /// Runs the in-page pass and resolves its elements to backend ids.
-    async fn detect_clickables(&self) -> Option<Vec<(i64, String)>> {
-        let r = self
-            .call(
-                "Runtime.evaluate",
-                json!({"expression": DETECT_JS, "returnByValue": false, "objectGroup": GROUP}),
-            )
-            .await
-            .ok()?;
-        let array = r["result"]["objectId"].as_str()?.to_string();
-        let count = r["result"]["description"]
-            .as_str()?
-            .strip_prefix("Array(")?
-            .strip_suffix(')')?
-            .parse::<usize>()
-            .ok()?;
-        if count == 0 {
-            return Some(Vec::new());
-        }
+    /// Resolves the elements of the in-page result array to backend ids.
+    async fn describe_clickables(&self, array: &str) -> Option<Vec<(i64, String)>> {
         let props = self
             .call(
                 "Runtime.getProperties",

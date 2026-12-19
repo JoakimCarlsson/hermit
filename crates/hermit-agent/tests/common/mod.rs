@@ -126,7 +126,7 @@ fn launch() -> Running {
         ])
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
-        .env("TMPDIR", &scratch)
+        .env("TMPDIR", &profile)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

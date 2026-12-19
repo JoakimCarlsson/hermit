@@ -181,7 +181,7 @@ impl Page {
             &mark,
             format!("hovered {}", format_ref(n)),
             Some(n),
-            Some(SettleKind::Action),
+            Some(SettleKind::Light),
         )
         .await
     }
@@ -209,19 +209,18 @@ impl Page {
         if let Some(c) = keys::editing_command(chord) {
             down["commands"] = json!([c]);
         }
-        self.call("Input.dispatchKeyEvent", down).await?;
-        self.call(
-            "Input.dispatchKeyEvent",
-            json!({
-                "type": "keyUp",
-                "modifiers": chord.modifiers,
-                "key": chord.key.key,
-                "code": chord.key.code,
-                "windowsVirtualKeyCode": chord.key.vk,
-                "nativeVirtualKeyCode": chord.key.vk,
-            }),
-        )
-        .await?;
+        let up = json!({
+            "type": "keyUp",
+            "modifiers": chord.modifiers,
+            "key": chord.key.key,
+            "code": chord.key.code,
+            "windowsVirtualKeyCode": chord.key.vk,
+            "nativeVirtualKeyCode": chord.key.vk,
+        });
+        tokio::try_join!(
+            self.call("Input.dispatchKeyEvent", down),
+            self.call("Input.dispatchKeyEvent", up),
+        )?;
         Ok(())
     }
 
@@ -366,7 +365,7 @@ impl Page {
                 .unwrap_or("scrolled")
                 .to_string()
         };
-        self.finish(&mark, message, None, Some(SettleKind::Action))
+        self.finish(&mark, message, None, Some(SettleKind::Light))
             .await
     }
 
