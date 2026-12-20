@@ -124,8 +124,11 @@ impl Page {
                     capped: true,
                 };
             }
+            let changed = self.inner.loading_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             if self.inner.loading.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = tokio::time::timeout(Duration::from_millis(cap - elapsed), changed).await;
                 continue;
             }
             let remaining = cap - elapsed;

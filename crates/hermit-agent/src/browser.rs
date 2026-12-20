@@ -31,11 +31,8 @@ pub struct TabInfo {
 /// mode, whose tabs are windowless; `SystemInfo.getInfo` shows it.
 const WINDOWLESS_TABS_SWITCH: &str = "--hermit-windowless-tabs";
 
-/// How many times to look for the tab a `window.open` created.
-const WINDOWLESS_OPEN_POLLS: usize = 50;
-
-/// Pause between two looks for the new tab.
-const WINDOWLESS_OPEN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long to wait for the tab a `window.open` created.
+const WINDOWLESS_OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Tab bookkeeping.
 #[derive(Default)]
@@ -222,6 +219,11 @@ impl Browser {
             .filter_map(|t| t["targetId"].as_str().map(str::to_string))
             .collect();
         let opener = known.first()?;
+        let mut created = self.cdp.subscribe();
+        self.cdp
+            .send(None, "Target.setDiscoverTargets", json!({"discover": true}))
+            .await
+            .ok()?;
         let attached = self
             .cdp
             .send(
@@ -252,18 +254,30 @@ impl Browser {
             )
             .await;
         opened.ok()?;
-        for _ in 0..WINDOWLESS_OPEN_POLLS {
-            let now = self.page_targets().await.ok()?;
-            let fresh = now
-                .iter()
-                .filter_map(|t| t["targetId"].as_str())
-                .find(|id| !known.iter().any(|k| k == id));
-            if let Some(id) = fresh {
-                return Some(id.to_string());
+        let wait = async {
+            loop {
+                match created.recv().await {
+                    Ok(ev)
+                        if ev.method == "Target.targetCreated"
+                            && ev.session_id.is_none()
+                            && ev.params["targetInfo"]["type"] == "page" =>
+                    {
+                        let info = &ev.params["targetInfo"];
+                        let url = info["url"].as_str().unwrap_or_default();
+                        let id = info["targetId"].as_str()?;
+                        if !url.starts_with("devtools://") && !known.iter().any(|k| k == id) {
+                            return Some(id.to_string());
+                        }
+                    }
+                    Err(RecvError::Closed) => return None,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                }
             }
-            tokio::time::sleep(WINDOWLESS_OPEN_POLL).await;
-        }
-        None
+        };
+        tokio::time::timeout(WINDOWLESS_OPEN_WAIT, wait)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Ids of the tabs this connection created that were not closed since.

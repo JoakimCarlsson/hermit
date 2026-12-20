@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -152,6 +153,20 @@ pub async fn resolve_endpoint(endpoint: &str) -> Result<String> {
     Ok(format!("ws://{authority}{ws_path}"))
 }
 
+/// An outgoing command frame, serialised without copying its parameters.
+#[derive(Serialize)]
+struct Frame<'a> {
+    /// Command id.
+    id: u64,
+    /// Method name.
+    method: &'a str,
+    /// Command parameters.
+    params: &'a Value,
+    /// Flat session id, absent for browser-level commands.
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+}
+
 impl Cdp {
     /// Connects to the browser behind `endpoint` and starts the reader and
     /// writer tasks.
@@ -218,16 +233,13 @@ impl Cdp {
             self.forget(id);
             return Err(Error::Closed("websocket closed".into()));
         }
-        let mut frame = json!({"id": id, "method": method, "params": params});
-        if let Some(s) = session {
-            frame["sessionId"] = Value::String(s.to_string());
-        }
-        if self
-            .inner
-            .outgoing
-            .send(Message::text(frame.to_string()))
-            .is_err()
-        {
+        let frame = serde_json::to_string(&Frame {
+            id,
+            method,
+            params: &params,
+            session_id: session,
+        })?;
+        if self.inner.outgoing.send(Message::text(frame)).is_err() {
             self.forget(id);
             return Err(Error::Closed("writer stopped".into()));
         }
@@ -250,7 +262,7 @@ impl Cdp {
 impl Inner {
     /// Routes one incoming text frame to a waiting command or to subscribers.
     fn dispatch(&self, text: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(text) else {
+        let Ok(mut value) = serde_json::from_str::<Value>(text) else {
             return;
         };
         if let Some(id) = value.get("id").and_then(Value::as_u64) {
@@ -265,14 +277,14 @@ impl Inner {
                             .unwrap_or("")
                             .to_string(),
                     }),
-                    None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+                    None => Ok(value["result"].take()),
                 };
                 let _ = tx.send(result);
             }
         } else if let Some(method) = value.get("method").and_then(Value::as_str) {
             let _ = self.events.send(Event {
                 method: method.to_string(),
-                params: value.get("params").cloned().unwrap_or(Value::Null),
+                params: value["params"].take(),
                 session_id: value
                     .get("sessionId")
                     .and_then(Value::as_str)

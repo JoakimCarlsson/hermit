@@ -110,28 +110,32 @@ enum Op {
 ///
 /// Returns each step with the line it concerns (old line for `Eq`/`Del`,
 /// new line for `Ins`).
-fn edit_script<'a>(old: &'a [String], new: &'a [String]) -> Vec<(Op, &'a str)> {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+fn edit_script<'a, S: AsRef<str>>(old: &'a [S], new: &'a [S]) -> Vec<(Op, &'a str)> {
+    let prefix = old
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| a.as_ref() == b.as_ref())
+        .count();
     let max_suffix = old.len().min(new.len()) - prefix;
     let suffix = old
         .iter()
         .rev()
         .zip(new.iter().rev())
         .take(max_suffix)
-        .take_while(|(a, b)| a == b)
+        .take_while(|(a, b)| a.as_ref() == b.as_ref())
         .count();
     let a = &old[prefix..old.len() - suffix];
     let b = &new[prefix..new.len() - suffix];
-    let mut ops: Vec<(Op, &str)> = old[..prefix].iter().map(|l| (Op::Eq, l.as_str())).collect();
+    let mut ops: Vec<(Op, &str)> = old[..prefix].iter().map(|l| (Op::Eq, l.as_ref())).collect();
     if a.len().saturating_mul(b.len()) > MAX_EXACT_CELLS {
-        ops.extend(a.iter().map(|l| (Op::Del, l.as_str())));
-        ops.extend(b.iter().map(|l| (Op::Ins, l.as_str())));
+        ops.extend(a.iter().map(|l| (Op::Del, l.as_ref())));
+        ops.extend(b.iter().map(|l| (Op::Ins, l.as_ref())));
     } else {
         let w = b.len() + 1;
         let mut lcs = vec![0u32; (a.len() + 1) * w];
         for i in (0..a.len()).rev() {
             for j in (0..b.len()).rev() {
-                lcs[i * w + j] = if a[i] == b[j] {
+                lcs[i * w + j] = if a[i].as_ref() == b[j].as_ref() {
                     lcs[(i + 1) * w + j + 1] + 1
                 } else {
                     lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
@@ -140,32 +144,32 @@ fn edit_script<'a>(old: &'a [String], new: &'a [String]) -> Vec<(Op, &'a str)> {
         }
         let (mut i, mut j) = (0, 0);
         while i < a.len() && j < b.len() {
-            if a[i] == b[j] {
-                ops.push((Op::Eq, a[i].as_str()));
+            if a[i].as_ref() == b[j].as_ref() {
+                ops.push((Op::Eq, a[i].as_ref()));
                 i += 1;
                 j += 1;
             } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
-                ops.push((Op::Del, a[i].as_str()));
+                ops.push((Op::Del, a[i].as_ref()));
                 i += 1;
             } else {
-                ops.push((Op::Ins, b[j].as_str()));
+                ops.push((Op::Ins, b[j].as_ref()));
                 j += 1;
             }
         }
-        ops.extend(a[i..].iter().map(|l| (Op::Del, l.as_str())));
-        ops.extend(b[j..].iter().map(|l| (Op::Ins, l.as_str())));
+        ops.extend(a[i..].iter().map(|l| (Op::Del, l.as_ref())));
+        ops.extend(b[j..].iter().map(|l| (Op::Ins, l.as_ref())));
     }
     ops.extend(
         old[old.len() - suffix..]
             .iter()
-            .map(|l| (Op::Eq, l.as_str())),
+            .map(|l| (Op::Eq, l.as_ref())),
     );
     ops
 }
 
 /// Renders the changes between two line lists as hunks with `context` lines
 /// of context. Returns an empty string when the lists are equal.
-pub fn hunks(old: &[String], new: &[String], context: usize) -> String {
+pub fn hunks<S: AsRef<str>>(old: &[S], new: &[S], context: usize) -> String {
     let ops = edit_script(old, new);
     let changed: Vec<usize> = ops
         .iter()
@@ -221,13 +225,10 @@ pub fn compute(old: &Rendered, new: &Rendered, target: Option<u32>) -> Diff {
     if old.url != new.url {
         return Diff::Full(new.text());
     }
-    let old_lines: Vec<String> = old.lines.iter().map(|l| l.text.clone()).collect();
     if old.signature() != new.signature() {
-        let h = hunks(
-            &old_lines,
-            &new.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>(),
-            CONTEXT,
-        );
+        let old_lines: Vec<&str> = old.lines.iter().map(|l| l.text.as_str()).collect();
+        let new_lines: Vec<&str> = new.lines.iter().map(|l| l.text.as_str()).collect();
+        let h = hunks(&old_lines, &new_lines, CONTEXT);
         return if h.is_empty() {
             Diff::Unchanged
         } else {
@@ -237,17 +238,12 @@ pub fn compute(old: &Rendered, new: &Rendered, target: Option<u32>) -> Diff {
     let Some(target) = target else {
         return Diff::Unchanged;
     };
-    let merged: Vec<String> = old
+    let old_lines: Vec<&str> = old.lines.iter().map(|l| l.text.as_str()).collect();
+    let merged: Vec<&str> = old
         .lines
         .iter()
         .zip(&new.lines)
-        .map(|(o, n)| {
-            if o.ref_id == target {
-                n.text.clone()
-            } else {
-                o.text.clone()
-            }
-        })
+        .map(|(o, n)| if o.ref_id == target { &n.text } else { &o.text }.as_str())
         .collect();
     let h = hunks(&old_lines, &merged, CONTEXT);
     if h.is_empty() {

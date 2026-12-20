@@ -2,6 +2,8 @@
 //! hover, wait_for, plus text and screenshot reads. Every action returns an
 //! [`Outcome`] carrying the page diff.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -25,11 +27,29 @@ pub const MAX_WAIT_MS: u64 = 60_000;
 /// Focuses an element and moves the caret to the end of its content.
 const FOCUS_JS: &str = "function() { this.focus(); try { if (typeof this.setSelectionRange === 'function' && typeof this.value === 'string') { const n = this.value.length; this.setSelectionRange(n, n); } else if (this.isContentEditable) { const r = document.createRange(); r.selectNodeContents(this); r.collapse(false); const s = getSelection(); s.removeAllRanges(); s.addRange(r); } } catch (e) {} }";
 
-/// Replaces an element's content and fires `input` and `change`.
-const FILL_JS: &str = "function(v) { this.focus(); if (this.isContentEditable) { this.textContent = v; } else { const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const d = Object.getOwnPropertyDescriptor(proto, 'value'); if (d && d.set) { d.set.call(this, v); } else { this.value = v; } } this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }";
+/// Focuses an element. A contenteditable element gets its whole content
+/// selected and `"editable"` is returned so the text can be inserted with real
+/// input; any other element gets `v` assigned through the native value setter,
+/// `input` and `change` fired, and `"value"` is returned.
+const FILL_JS: &str = "function(v) { this.focus(); if (this.isContentEditable) { const r = document.createRange(); r.selectNodeContents(this); const s = getSelection(); s.removeAllRanges(); s.addRange(r); return 'editable'; } const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const d = Object.getOwnPropertyDescriptor(proto, 'value'); if (d && d.set) { d.set.call(this, v); } else { this.value = v; } this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); return 'value'; }";
+
+/// Reads the text an element holds: its value, or the text of an editable.
+const CONTENT_JS: &str = "function() { return this.isContentEditable ? this.innerText : (typeof this.value === 'string' ? this.value : this.textContent); }";
+
+/// Whether the focused element accepts line breaks: a textarea or an editable.
+const MULTILINE_JS: &str = "(() => { const e = document.activeElement; return !!e && (e.tagName === 'TEXTAREA' || e.isContentEditable); })()";
+
+/// Scrolls the nearest descendant, else ancestor, with a non-empty box into
+/// view and returns the centre of that box as `[x, y]`, or `null`.
+const BOX_FALLBACK_JS: &str = "function() { const ok = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; let t = Array.from(this.querySelectorAll('*')).find(ok); for (let p = this.parentElement; !t && p; p = p.parentElement) { if (ok(p)) t = p; } if (!t) return null; t.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); const r = t.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }";
 
 /// Chooses an option of a `<select>` by value or label.
 const SELECT_JS: &str = "function(want) { let sel = this; if (sel.tagName === 'OPTION') sel = sel.parentElement; if (!sel || sel.tagName !== 'SELECT') throw new Error('not a select element'); const opts = Array.from(sel.options); const t = s => s.trim(); const lower = want.toLowerCase(); const o = opts.find(o => o.value === want) || opts.find(o => t(o.text) === want || o.label === want) || opts.find(o => t(o.text).toLowerCase() === lower); if (!o) throw new Error('no option ' + JSON.stringify(want) + ' (options: ' + opts.map(o => t(o.text)).join(', ') + ')'); sel.selectedIndex = o.index; sel.dispatchEvent(new Event('input', { bubbles: true })); sel.dispatchEvent(new Event('change', { bubbles: true })); return t(o.text); }";
+
+/// In-page wait: `(mode, arg, gone, timeout)` to a promise of `"now"`,
+/// `"later"` or `"timeout"`, settled by a `MutationObserver` and a 250 ms
+/// safety timer.
+const WAIT_JS: &str = "(mode, arg, gone, timeout) => new Promise(resolve => { const holds = () => mode === 'text' ? (document.body ? document.body.innerText : '').includes(arg) : !!document.querySelector(arg); const done = () => holds() !== gone; if (done()) return resolve('now'); let obs = null, tick = 0, t = 0; const finish = v => { obs.disconnect(); clearInterval(tick); clearTimeout(t); resolve(v); }; const check = () => { if (done()) finish('later'); }; obs = new MutationObserver(check); obs.observe(document, { subtree: true, childList: true, characterData: true, attributes: true }); tick = setInterval(check, 250); t = setTimeout(() => finish('timeout'), timeout); })";
 
 /// Options of [`Page::scroll`].
 #[derive(Clone, Debug, Default)]
@@ -102,29 +122,43 @@ impl Page {
     }
 
     /// Scrolls an element into view and returns its centre in viewport
-    /// coordinates, from the box model.
+    /// coordinates, from the box model. An element without a usable box
+    /// (an accessible button whose content lives in descendants, say) falls
+    /// back to its nearest descendant, then ancestor, with a non-empty box.
+    ///
+    /// # Errors
+    /// Returns [`Error::Page`] when neither the element nor a relative has a box.
     pub(crate) async fn center_of(&self, object_id: &str) -> Result<(f64, f64)> {
-        let (_, model) = tokio::try_join!(
+        let (_, model) = tokio::join!(
             self.call("DOM.scrollIntoViewIfNeeded", json!({"objectId": object_id})),
             self.call("DOM.getBoxModel", json!({"objectId": object_id})),
-        )?;
-        let quad: Vec<f64> = model["model"]["content"]
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_f64).collect())
+        );
+        let quad: Vec<f64> = model
+            .ok()
+            .and_then(|m| {
+                m["model"]["content"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_f64).collect())
+            })
             .unwrap_or_default();
-        if quad.len() < 8 {
-            return Err(Error::Page("element has no box (not rendered)".into()));
+        if quad.len() >= 8 {
+            let xs = [quad[0], quad[2], quad[4], quad[6]];
+            let ys = [quad[1], quad[3], quad[5], quad[7]];
+            let width = xs.iter().cloned().fold(f64::MIN, f64::max)
+                - xs.iter().cloned().fold(f64::MAX, f64::min);
+            let height = ys.iter().cloned().fold(f64::MIN, f64::max)
+                - ys.iter().cloned().fold(f64::MAX, f64::min);
+            if width > 0.0 && height > 0.0 {
+                return Ok((xs.iter().sum::<f64>() / 4.0, ys.iter().sum::<f64>() / 4.0));
+            }
         }
-        let xs = [quad[0], quad[2], quad[4], quad[6]];
-        let ys = [quad[1], quad[3], quad[5], quad[7]];
-        let width = xs.iter().cloned().fold(f64::MIN, f64::max)
-            - xs.iter().cloned().fold(f64::MAX, f64::min);
-        let height = ys.iter().cloned().fold(f64::MIN, f64::max)
-            - ys.iter().cloned().fold(f64::MAX, f64::min);
-        if width <= 0.0 || height <= 0.0 {
-            return Err(Error::Page("element has an empty box".into()));
+        let centre = self.call_on(object_id, BOX_FALLBACK_JS, vec![]).await?;
+        match (centre[0].as_f64(), centre[1].as_f64()) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => Err(Error::Page(
+                "element has an empty box and no descendant or ancestor with one".into(),
+            )),
         }
-        Ok((xs.iter().sum::<f64>() / 4.0, ys.iter().sum::<f64>() / 4.0))
     }
 
     /// Dispatches one mouse event.
@@ -186,8 +220,9 @@ impl Page {
         .await
     }
 
-    /// Sends the key down and up events of a chord.
-    async fn send_chord(&self, chord: &Chord) -> Result<()> {
+    /// The `Input.dispatchKeyEvent` parameters of the down and up events of a
+    /// chord.
+    fn chord_events(chord: &Chord) -> [Value; 2] {
         let blocked = chord.modifiers & (keys::ALT | keys::CONTROL | keys::META) != 0;
         let text = if blocked {
             None
@@ -217,11 +252,27 @@ impl Page {
             "windowsVirtualKeyCode": chord.key.vk,
             "nativeVirtualKeyCode": chord.key.vk,
         });
-        tokio::try_join!(
-            self.call("Input.dispatchKeyEvent", down),
-            self.call("Input.dispatchKeyEvent", up),
-        )?;
+        [down, up]
+    }
+
+    /// Sends key events in order without waiting between them: every frame is
+    /// queued on the ordered writer before the first reply is awaited.
+    ///
+    /// # Errors
+    /// The first error of any event.
+    async fn dispatch_keys(&self, events: Vec<Value>) -> Result<()> {
+        let sends = events
+            .into_iter()
+            .map(|e| self.call("Input.dispatchKeyEvent", e));
+        for reply in futures_util::future::join_all(sends).await {
+            reply?;
+        }
         Ok(())
+    }
+
+    /// Sends the key down and up events of a chord.
+    async fn send_chord(&self, chord: &Chord) -> Result<()> {
+        self.dispatch_keys(Self::chord_events(chord).into()).await
     }
 
     /// Focuses the element of `reference` and returns its ref number.
@@ -231,9 +282,12 @@ impl Page {
         Ok(n)
     }
 
-    /// Types `text` key by key into the element `reference` (focused first,
+    /// Types `text` key by key (all events are queued back to back and their
+    /// replies awaited together) into the element `reference` (focused first,
     /// caret at the end) or, without a ref, into the focused element.
-    /// `\n` presses Enter and `\t` presses Tab.
+    /// `\t` presses Tab. `\n` never submits: in a textarea or an editable it
+    /// inserts a line break (Shift+Enter) and in a single-line input it is
+    /// skipped; submit explicitly with [`Page::press`].
     ///
     /// # Errors
     /// Fails for unusable refs or when key events are rejected.
@@ -243,15 +297,41 @@ impl Page {
             Some(r) => Some(self.focus_ref(r).await?),
             None => None,
         };
+        let mut chords: HashMap<char, Chord> = HashMap::new();
+        let mut batch: Vec<Value> = Vec::new();
+        let mut multiline: Option<bool> = None;
         for c in text.chars() {
-            let spec = match c {
-                '\n' => "Enter".to_string(),
-                '\t' => "Tab".to_string(),
-                other => other.to_string(),
+            let key = match c {
+                '\n' => {
+                    if multiline.is_none() {
+                        self.dispatch_keys(std::mem::take(&mut batch)).await?;
+                        multiline = Some(self.eval(MULTILINE_JS).await? == json!(true));
+                    }
+                    if multiline != Some(true) {
+                        continue;
+                    }
+                    '\n'
+                }
+                '\t' => {
+                    multiline = None;
+                    '\t'
+                }
+                other => other,
             };
-            let chord = parse_chord(&spec, &[])?;
-            self.send_chord(&chord).await?;
+            let chord = match chords.entry(key) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(v) => {
+                    let spec = match key {
+                        '\n' => "Shift+Enter".to_string(),
+                        '\t' => "Tab".to_string(),
+                        other => other.to_string(),
+                    };
+                    v.insert(parse_chord(&spec, &[])?)
+                }
+            };
+            batch.extend(Self::chord_events(chord));
         }
+        self.dispatch_keys(batch).await?;
         let what = target.map_or("focused element".to_string(), format_ref);
         self.finish(
             &mark,
@@ -262,15 +342,31 @@ impl Page {
         .await
     }
 
-    /// Sets the value of the element `reference` to `text`, replacing its
-    /// content, and fires `input` and `change`.
+    /// Sets the content of the element `reference` to `text`, replacing it.
+    /// Inputs and textareas get their value set with `input` and `change`
+    /// fired; a contenteditable editor has its content selected and the text
+    /// inserted with real input events (`\n` becomes a line break, never a
+    /// submit) so framework editors see it. The result is read back.
     ///
     /// # Errors
-    /// Fails for unusable refs or elements that cannot hold text.
+    /// Fails for unusable refs and returns [`Error::Page`] when the element's
+    /// content, ignoring whitespace, is not `text` afterwards.
     pub async fn fill(&self, reference: &str, text: &str) -> Result<Outcome> {
         let mark = self.mark();
         let (n, object) = self.resolve(reference).await?;
-        self.call_on(&object, FILL_JS, vec![json!(text)]).await?;
+        let kind = self.call_on(&object, FILL_JS, vec![json!(text)]).await?;
+        if kind == json!("editable") {
+            self.insert_lines(text).await?;
+        }
+        let got = self.call_on(&object, CONTENT_JS, vec![]).await?;
+        let got = got.as_str().unwrap_or_default();
+        let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        if squash(got) != squash(text) {
+            return Err(Error::Page(format!(
+                "fill of {} did not take: expected {text:?}, element holds {got:?}",
+                format_ref(n)
+            )));
+        }
         self.finish(
             &mark,
             format!("filled {}", format_ref(n)),
@@ -278,6 +374,23 @@ impl Page {
             Some(SettleKind::Action),
         )
         .await
+    }
+
+    /// Inserts `text` at the selection with `Input.insertText`, replacing the
+    /// selection, with a Shift+Enter line break between its lines.
+    async fn insert_lines(&self, text: &str) -> Result<()> {
+        let shift_enter = parse_chord("Shift+Enter", &[])?;
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                self.send_chord(&shift_enter).await?;
+            }
+            if !line.is_empty() {
+                self.call("Input.insertText", json!({"text": line})).await?;
+            } else if i == 0 {
+                self.send_chord(&parse_chord("Delete", &[])?).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Chooses the option of a `<select>` (ref of the select or of one of
@@ -396,8 +509,10 @@ impl Page {
         false
     }
 
-    /// Polls until text, selector or ref appears (or, with `gone`, vanishes)
-    /// every 50 ms.
+    /// Waits until text, selector or ref appears (or, with `gone`, vanishes):
+    /// text and selector waits resolve inside the page on DOM mutations, and
+    /// fall back to polling every [`WAIT_POLL_MS`] ms when the page cannot
+    /// answer; ref waits poll.
     ///
     /// # Errors
     /// Returns [`Error::Timeout`] when the condition does not come true in
@@ -424,24 +539,15 @@ impl Page {
             .or_else(|| opts.selector.clone().map(|s| format!("selector {s}")))
             .or_else(|| opts.reference.clone().map(|r| format!("ref {r}")))
             .unwrap_or_default();
-        let mut polls = 0u32;
-        loop {
-            if self.wait_holds(opts).await != opts.gone {
-                break;
-            }
-            if start.elapsed() >= Duration::from_millis(timeout) {
-                return Err(Error::Timeout(format!(
-                    "{what} {} after {timeout} ms",
-                    if opts.gone {
-                        "still present"
-                    } else {
-                        "not found"
-                    }
-                )));
-            }
-            polls += 1;
-            tokio::time::sleep(Duration::from_millis(WAIT_POLL_MS)).await;
-        }
+        let in_page = if opts.reference.is_none() {
+            self.wait_in_page(opts, timeout, &what).await
+        } else {
+            None
+        };
+        let polls = match in_page {
+            Some(done) => done?,
+            None => self.poll_wait(opts, &what, start, timeout).await?,
+        };
         if self.quick {
             crate::cdp::lock(&self.inner.pending).take();
         }
@@ -454,6 +560,71 @@ impl Page {
             kind,
         )
         .await
+    }
+
+    /// Error of a wait that ran out of time.
+    fn wait_timeout(opts: &WaitOptions, what: &str, timeout: u64) -> Error {
+        Error::Timeout(format!(
+            "{what} {} after {timeout} ms",
+            if opts.gone {
+                "still present"
+            } else {
+                "not found"
+            }
+        ))
+    }
+
+    /// Waits for a text or selector condition with one in-page promise that a
+    /// `MutationObserver` (and a slow safety timer) resolves. Returns the
+    /// number of polls (0 when it already held), or `None` when the page
+    /// could not answer, such as when a navigation destroyed the context.
+    async fn wait_in_page(
+        &self,
+        opts: &WaitOptions,
+        timeout: u64,
+        what: &str,
+    ) -> Option<Result<u32>> {
+        let (mode, arg) = match (&opts.text, &opts.selector) {
+            (Some(t), _) => ("text", t),
+            (None, Some(s)) => ("selector", s),
+            (None, None) => return None,
+        };
+        let expression = format!(
+            "({WAIT_JS})({}, {}, {}, {timeout})",
+            json!(mode),
+            json!(arg),
+            opts.gone
+        );
+        match self.eval(&expression).await.ok()?.as_str()? {
+            "now" => Some(Ok(0)),
+            "later" => Some(Ok(1)),
+            _ => Some(Err(Self::wait_timeout(opts, what, timeout))),
+        }
+    }
+
+    /// Polls the wait condition every [`WAIT_POLL_MS`] until it holds (or,
+    /// with `gone`, stops holding) and returns the number of polls.
+    ///
+    /// # Errors
+    /// Returns [`Error::Timeout`] after `timeout` milliseconds since `start`.
+    async fn poll_wait(
+        &self,
+        opts: &WaitOptions,
+        what: &str,
+        start: Instant,
+        timeout: u64,
+    ) -> Result<u32> {
+        let mut polls = 0u32;
+        loop {
+            if self.wait_holds(opts).await != opts.gone {
+                return Ok(polls);
+            }
+            if start.elapsed() >= Duration::from_millis(timeout) {
+                return Err(Self::wait_timeout(opts, what, timeout));
+            }
+            polls += 1;
+            tokio::time::sleep(Duration::from_millis(WAIT_POLL_MS)).await;
+        }
     }
 
     /// The visible text of the page (`document.body.innerText`).

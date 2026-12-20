@@ -10,13 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+
 use crate::cdp::{Event, lock};
 
 /// Longest time a response waits for a started download to finish.
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
-
-/// Interval at which a response polls a running download.
-const POLL: Duration = Duration::from_millis(20);
 
 /// One download the browser announced.
 #[derive(Debug)]
@@ -45,6 +44,8 @@ struct State {
 pub struct Downloads {
     /// The state.
     state: Mutex<State>,
+    /// Woken when a download completes or is cancelled.
+    finished: Notify,
 }
 
 /// The directory downloads go to unless configured: `~/.cache/hermit/downloads`.
@@ -90,6 +91,7 @@ impl Downloads {
                 done: Vec::new(),
                 reported: 0,
             }),
+            finished: Notify::new(),
         }
     }
 
@@ -114,13 +116,16 @@ impl Downloads {
                 let dir = state.dir.clone();
                 state.running.insert(guid, Item { dir, name });
             }
-            "Browser.downloadProgress" => match ev.params["state"].as_str() {
-                Some("completed") => self.complete(&guid),
-                Some("canceled") => {
-                    lock(&self.state).running.remove(&guid);
+            "Browser.downloadProgress" => {
+                match ev.params["state"].as_str() {
+                    Some("completed") => self.complete(&guid),
+                    Some("canceled") => {
+                        lock(&self.state).running.remove(&guid);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+                self.finished.notify_waiters();
+            }
             _ => {}
         }
     }
@@ -147,9 +152,18 @@ impl Downloads {
 
     /// Waits (at most ten seconds) until no download is running.
     pub async fn wait_idle(&self) {
-        let start = Instant::now();
-        while self.in_progress() && start.elapsed() < WAIT_LIMIT {
-            tokio::time::sleep(POLL).await;
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            let finished = self.finished.notified();
+            tokio::pin!(finished);
+            finished.as_mut().enable();
+            if !self.in_progress() {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if tokio::time::timeout(left, finished).await.is_err() {
+                return;
+            }
         }
     }
 

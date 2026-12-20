@@ -250,9 +250,16 @@ On `Browser`: `tabs`, `open`, `close`, `select`, `page`, `active`,
   model with real `Input.dispatchMouseEvent` events (the three events of a
   click are sent back to back). `click_at(x, y)` clicks viewport coordinates.
 * `type_text` focuses the element (caret at the end) and sends one
-  `Input.dispatchKeyEvent` down/up pair per character; `\n` is Enter, `\t` Tab.
-* `fill` sets the value through the native setter and fires `input` and
-  `change`.
+  `Input.dispatchKeyEvent` down/up pair per character; `\t` is Tab. `\n` never
+  submits: in a textarea or contenteditable it is Shift+Enter (a line break),
+  in a single-line input it is skipped. Submit with `press("Enter")`.
+* `fill` sets inputs and textareas through the native setter and fires `input`
+  and `change`; a contenteditable editor has its content selected and the text
+  inserted with `Input.insertText` (lines joined by Shift+Enter) so framework
+  editors such as Lexical see it. The content is read back and a mismatch
+  (ignoring whitespace) is an error.
+* `click`/`hover` of an element with an empty box use the nearest descendant,
+  then ancestor, with a non-empty box.
 * `select` picks a `<select>` option by value or label (the ref may be the
   select or one of its options).
 * `check(ref, checked)` brings a checkbox, radio button or ARIA checkable
@@ -327,6 +334,7 @@ page.type(ref|null, text)                page.fill(ref, text)       page.select(
 page.check(ref, on = true)               page.drag(fromRef, toRef)  page.upload(ref, paths)
 page.press(key, {modifiers, ref} | [modifiers])
 page.scroll({ref, direction, amount})    page.waitFor({text|selector|ref, gone, timeout})
+page.wait(ms)  sleep(ms)                 (cap 10 s per call; setTimeout/clearTimeout exist too)
 page.snapshot({interactive, maxDepth})   -> string
 page.find({role, name, exact, nth})      -> ref string
 page.grep(regex, {over, limit} | over)   -> array of lines; regex is a string or a RegExp

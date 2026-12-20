@@ -1,0 +1,38 @@
+<!doctype html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>Editor</title>
+</head>
+
+<body>
+  <div id="editor" role="textbox" aria-label="Message" contenteditable="true"
+    style="border:1px solid #888;min-height:2em"></div>
+  <textarea id="area" aria-label="Notes"></textarea>
+  <input id="line" aria-label="Single">
+  <ul id="sent"></ul>
+  <div id="wrap" style="width:100px;height:30px">
+    <div id="zero" role="button" aria-label="Zero box" style="display:contents"
+      onmouseover="document.title='hovered zero'" onclick="document.title='clicked zero'"><span
+        style="display:inline-block;width:80px;height:20px">inner</span></div>
+  </div>
+  <div role="button" aria-label="More actions for your message: erkände"
+    style="visibility:hidden;width:50px;height:20px">hidden</div>
+  <script>
+    document.getElementById('editor').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        const li = document.createElement('li');
+        li.textContent = e.target.innerText;
+        document.getElementById('sent').appendChild(li);
+        e.target.textContent = '';
+      }
+    });
+    document.getElementById('line').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') document.title = 'submitted';
+    });
+  </script>
+</body>
+
+</html>

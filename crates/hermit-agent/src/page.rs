@@ -3,7 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
 use std::time::Instant;
+use tokio::sync::Notify;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -14,9 +16,13 @@ use crate::diff::{self, Diff, DiffMode};
 use crate::downloads::Downloads;
 use crate::error::{Error, Result};
 use crate::output::OutputStore;
-use crate::refs::{RefEntry, RefTable, format_ref, parse_ref};
+use crate::refs::{NodeKey, RefEntry, RefTable, format_ref, parse_ref};
 use crate::settle::{INSTALL_JS, SettleKind, Settled};
 use crate::snapshot::{AxTree, CLICKABLE_ROLE, FrameAx, Rendered, SnapshotOptions, render};
+
+/// In-page search used by `find` when the accessibility tree has no match:
+/// `(role, name, exact, nth)` to the element or `null`.
+const FIND_DOM_JS: &str = "(role, name, exact, nth) => { const implicit = { button: 'button,input[type=button],input[type=submit],input[type=reset],summary', link: 'a[href]', textbox: 'input:not([type]),input[type=text],input[type=email],input[type=search],input[type=url],input[type=tel],input[type=password],textarea', checkbox: 'input[type=checkbox]', radio: 'input[type=radio]', heading: 'h1,h2,h3,h4,h5,h6', img: 'img' }; const r = role ? role.toLowerCase().replace(/[^a-z-]/g, '') : null; const sel = r ? '[role=\\'' + r + '\\' i]' + (implicit[r] ? ',' + implicit[r] : '') : '*'; const want = name === null ? null : name.toLowerCase(); const label = e => (e.getAttribute('aria-label') || e.getAttribute('title') || e.innerText || e.value || e.textContent || '').replace(/\\s+/g, ' ').trim(); const hits = Array.from(document.querySelectorAll(sel)).filter(e => { if (want === null) return true; const l = label(e); return exact ? l === name : l.toLowerCase().includes(want); }); return hits[nth] || null; }";
 
 /// What to do when the page opens a JavaScript dialog.
 ///
@@ -139,7 +145,7 @@ impl Outcome {
 #[derive(Clone, Debug)]
 pub struct Mark {
     /// Snapshot taken before the action, if any.
-    last: Option<Rendered>,
+    last: Option<Arc<Rendered>>,
 }
 
 impl Mark {
@@ -155,7 +161,7 @@ pub(crate) struct PageState {
     /// Ref table of the page.
     pub refs: RefTable,
     /// Latest snapshot, the baseline of the next diff.
-    pub last: Option<Rendered>,
+    pub last: Option<Arc<Rendered>>,
     /// Options used for the latest snapshot; interactive until a caller asks
     /// for the full tree.
     pub view: SnapshotOptions,
@@ -193,6 +199,8 @@ pub(crate) struct PageInner {
     pub state: Mutex<PageState>,
     /// Whether the main frame is currently loading.
     pub loading: AtomicBool,
+    /// Woken whenever `loading` changes.
+    pub loading_changed: Notify,
     /// Settle wait owed by quick actions: its kind and when the action ended.
     pub pending: Mutex<Option<(SettleKind, Instant)>>,
     /// Download bookkeeping shared with the browser.
@@ -284,9 +292,11 @@ impl PageInner {
             }
             "Page.frameStartedLoading" if main_frame => {
                 self.loading.store(true, Ordering::SeqCst);
+                self.loading_changed.notify_waiters();
             }
             "Page.frameStoppedLoading" if main_frame => {
                 self.loading.store(false, Ordering::SeqCst);
+                self.loading_changed.notify_waiters();
             }
             _ => {}
         }
@@ -332,6 +342,7 @@ impl Page {
             target_id: target_id.to_string(),
             state: Mutex::new(PageState::default()),
             loading: AtomicBool::new(false),
+            loading_changed: Notify::new(),
             pending: Mutex::new(None),
             downloads,
         });
@@ -479,7 +490,7 @@ impl Page {
     /// # Errors
     /// Fails when the frame's tree cannot be fetched.
     async fn fetch_frame(&self, f: &FrameInfo) -> Result<FrameAx> {
-        let tree = self
+        let mut tree = self
             .call("Accessibility.getFullAXTree", json!({"frameId": f.id}))
             .await?;
         let owner = if f.parent.is_some() {
@@ -495,7 +506,7 @@ impl Page {
             loader_id: f.loader.clone(),
             parent_frame: f.parent.clone(),
             owner_backend: owner,
-            nodes: tree["nodes"].clone(),
+            nodes: tree["nodes"].take(),
         })
     }
 
@@ -538,11 +549,11 @@ impl Page {
     ///
     /// # Errors
     /// Propagates CDP errors.
-    pub async fn snapshot(&self, opts: SnapshotOptions) -> Result<Rendered> {
+    pub async fn snapshot(&self, opts: SnapshotOptions) -> Result<Arc<Rendered>> {
         let tree = self.fetch_tree(true).await?;
         let mut state = lock(&self.inner.state);
         state.refs.sync_main_loader(&tree.main_loader);
-        let rendered = render(&tree, &mut state.refs, opts, &tree.page_url);
+        let rendered = Arc::new(render(&tree, &mut state.refs, opts, &tree.page_url));
         state.last = Some(rendered.clone());
         state.view = opts;
         Ok(rendered)
@@ -566,7 +577,8 @@ impl Page {
         self.inner.downloads.all()
     }
 
-    /// Finds an element by role and name and returns its ref (`eN`).
+    /// Finds an element by role and name and returns its ref (`eN`), falling
+    /// back to the DOM for elements the accessibility tree omits.
     ///
     /// Without `exact` the name matches case-insensitively as a substring.
     /// `nth` picks the n-th match (0-based). No prior snapshot is needed.
@@ -583,13 +595,30 @@ impl Page {
         let tree = self
             .fetch_tree(role.is_some_and(|r| r.eq_ignore_ascii_case(CLICKABLE_ROLE)))
             .await?;
-        let idx = tree.find(role, name, exact, nth).ok_or_else(|| {
-            Error::NotFound(format!(
-                "no element with role {:?} name {:?}",
-                role.unwrap_or("*"),
-                name.unwrap_or("*")
-            ))
-        })?;
+        let Some(idx) = tree.find(role, name, exact, nth) else {
+            let backend = self
+                .find_in_dom(role, name, exact, nth)
+                .await
+                .ok_or_else(|| {
+                    Error::NotFound(format!(
+                        "no element with role {:?} name {:?}",
+                        role.unwrap_or("*"),
+                        name.unwrap_or("*")
+                    ))
+                })?;
+            let root = &tree.nodes[tree.roots[0]];
+            let key = NodeKey {
+                loader: root.loader.clone(),
+                frame: root.frame.clone(),
+                backend,
+            };
+            let mut state = lock(&self.inner.state);
+            state.refs.sync_main_loader(&tree.main_loader);
+            let n = state
+                .refs
+                .assign(key, role.unwrap_or("generic"), name.unwrap_or(""), 0);
+            return Ok(format_ref(n));
+        };
         let node = &tree.nodes[idx];
         let mut state = lock(&self.inner.state);
         state.refs.sync_main_loader(&tree.main_loader);
@@ -597,6 +626,43 @@ impl Page {
             .refs
             .assign(tree.key(idx), &node.role, &node.name, node.ordinal);
         Ok(format_ref(n))
+    }
+
+    /// Looks for the element in the main frame's DOM when the accessibility
+    /// tree has none: the tree drops hidden, zero-size and hover-only
+    /// elements. Matches `role` through the `role` attribute or the native
+    /// element, and `name` through `aria-label`, `title`, text or value, with
+    /// the same substring rules as [`Page::find`]. Returns the backend node id.
+    async fn find_in_dom(
+        &self,
+        role: Option<&str>,
+        name: Option<&str>,
+        exact: bool,
+        nth: usize,
+    ) -> Option<i64> {
+        if role.is_none() && name.is_none() {
+            return None;
+        }
+        let expression = format!(
+            "({FIND_DOM_JS})({}, {}, {}, {})",
+            json!(role),
+            json!(name),
+            exact,
+            nth
+        );
+        let r = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": expression, "returnByValue": false}),
+            )
+            .await
+            .ok()?;
+        let object_id = r["result"]["objectId"].as_str()?;
+        let d = self
+            .call("DOM.describeNode", json!({"objectId": object_id}))
+            .await
+            .ok()?;
+        d["node"]["backendNodeId"].as_i64()
     }
 
     /// Resolves a ref to a live remote object, recovering stale refs by
@@ -761,7 +827,7 @@ impl Page {
         let dialogs = std::mem::take(&mut lock(&self.inner.state).dialogs);
         Ok(Outcome {
             message,
-            url: new.url,
+            url: new.url.clone(),
             url_changed,
             dialogs,
             downloads,

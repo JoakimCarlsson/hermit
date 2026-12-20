@@ -33,13 +33,29 @@ pub const DEFAULT_BUDGET: Duration = Duration::from_secs(30);
 /// JavaScript stack limit of the sandbox in bytes.
 const STACK_LIMIT: usize = 512 * 1024;
 
-/// Script defining `page`, `browser` and `log` on top of the native bridge.
+/// Longest single `sleep` in milliseconds; longer requests are cut to it.
+const MAX_SLEEP_MS: f64 = 10_000.0;
+
+/// Script defining `page`, `browser`, `log`, `sleep` and `setTimeout` on top of the native bridge.
 const PRELUDE: &str = r#"
 (() => {
   const call = globalThis.__call;
   const emit = globalThis.__log;
   delete globalThis.__call;
   delete globalThis.__log;
+  const nap = globalThis.__sleep;
+  delete globalThis.__sleep;
+  const sleep = (ms) => nap(Math.max(0, Number(ms) || 0));
+  const timers = new Set();
+  let nextTimer = 0;
+  globalThis.sleep = sleep;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = ++nextTimer;
+    timers.add(id);
+    sleep(ms).then(() => { if (timers.delete(id)) fn(...args); });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
   const invoke = async (name, args) => {
     const r = JSON.parse(await call(name, JSON.stringify(args === undefined ? null : args, (k, v) => v instanceof RegExp ? { $regexp: String(v) } : v)));
     if (r.error !== undefined) throw new Error(r.error);
@@ -72,6 +88,7 @@ const PRELUDE: &str = r#"
       downloads: () => invoke('downloads', { tab }),
     };
     h.wait_for = h.waitFor;
+    h.wait = sleep;
     return h;
   };
   globalThis.page = handle(null);
@@ -461,9 +478,18 @@ async fn execute(
         })
         .catch(&ctx)
         .map_err(|e| e.to_string())?;
+        let nap = Function::new(
+            ctx.clone(),
+            Async(move |ms: f64| async move {
+                tokio::time::sleep(Duration::from_millis(ms.clamp(0.0, MAX_SLEEP_MS) as u64)).await;
+            }),
+        )
+        .catch(&ctx)
+        .map_err(|e| e.to_string())?;
         let globals = ctx.globals();
         globals
             .set("__call", call)
+            .and_then(|_| globals.set("__sleep", nap))
             .and_then(|_| globals.set("__log", log))
             .catch(&ctx)
             .map_err(|e| e.to_string())?;
@@ -495,7 +521,7 @@ async fn execute(
 ///
 /// The script is the body of an `async` function: it may `await` and
 /// `return` a JSON-serialisable value. In scope: `page` (active tab),
-/// `browser`, `log(...)`. See `docs/agent.md` for the API.
+/// `browser`, `log(...)`, `sleep(ms)`, `setTimeout`. See `docs/agent.md` for the API.
 ///
 /// Budget, memory and script errors are reported in
 /// [`RunOutcome::error`], not as `Err`; the final diff is still attached.
