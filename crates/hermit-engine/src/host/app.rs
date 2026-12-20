@@ -7,21 +7,15 @@
 
 use cef::rc::Rc;
 use cef::{
-    App, BrowserProcessHandler, BrowserSettings, CefString, CommandLine, ImplApp,
-    ImplBrowserProcessHandler, ImplCommandLine, WindowInfo, WrapApp, WrapBrowserProcessHandler,
-    browser_host_create_browser, wrap_app, wrap_browser_process_handler,
+    App, BrowserProcessHandler, CefString, CommandLine, ImplApp, ImplBrowserProcessHandler,
+    ImplCommandLine, WindowInfo, WrapApp, WrapBrowserProcessHandler, browser_host_create_browser,
+    wrap_app, wrap_browser_process_handler,
 };
 use hermit_engine::cli::{CliOptions, Mode};
 use hermit_engine::privacy::{self, Switch};
 
 use super::state;
 use super::{handlers, prefs, views};
-
-/// Frame rate of windowless browsers in headless mode.
-const HEADLESS_FPS: i32 = 30;
-
-/// Frame rate of windowless browsers in offscreen mode.
-const OFFSCREEN_FPS: i32 = 60;
 
 /// Returns the Chromium switches (name, optional value) for the browser process.
 pub fn browser_switches(options: &CliOptions) -> Vec<Switch> {
@@ -31,16 +25,8 @@ pub fn browser_switches(options: &CliOptions) -> Vec<Switch> {
 /// Creates the windowless browser used by headless and offscreen modes.
 fn open_windowless() {
     let shared = state::shared();
-    let rate = if shared.options.mode == Mode::Offscreen {
-        OFFSCREEN_FPS
-    } else {
-        HEADLESS_FPS
-    };
     let window_info = WindowInfo::default().set_as_windowless(0);
-    let settings = BrowserSettings {
-        windowless_frame_rate: rate,
-        ..Default::default()
-    };
+    let settings = handlers::windowless_settings();
     let mut client = handlers::new_client();
     let url = CefString::from(shared.options.url.as_str());
     let created = browser_host_create_browser(

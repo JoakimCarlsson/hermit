@@ -125,8 +125,9 @@ If the cache directory is moved after a build, either rebuild or set
   default menu in, so the client's context menu handler empties the menu
   model. The page still receives its own `contextmenu` event. Window mode keeps
   the native menu.
-* Popups are not opened as windows in headless and offscreen mode: a
-  `window.open` / `target=_blank` navigation is loaded in the main frame.
+* Popups are not opened as desktop windows in headless and offscreen mode: a
+  `window.open` / `target=_blank` popup becomes a new windowless tab (see
+  "Tabs in headless and offscreen mode" below).
 * Vendor background services are off by default: component updates, network
   time, optimization guide, Safe Browsing, spellcheck dictionary downloads and
   similar traffic to Google endpoints. The helper adds Chromium switches and
@@ -136,3 +137,110 @@ If the cache directory is moved after a build, either rebuild or set
   helper on `about:blank` contacts no host. `--allow-vendor-services` restores
   stock behaviour and `--net-log FILE` records Chromium's network log. See
   [privacy.md](privacy.md) for every item, what it breaks and how to measure.
+
+## Tabs in headless and offscreen mode
+
+Only the helper's first tab is created by the helper itself, as a windowless
+(off-screen rendered) browser. CDP's `Target.createTarget` is different: CEF's
+Chrome runtime answers it with an ordinary top-level browser window (tab strip,
+address bar, about 2500x1300 on the owner's screen) and, with `DISPLAY` set
+(`--ozone-platform=x11`), that window appears on the desktop. With Ozone's
+headless platform the window is not shown, but the tab then never produces a
+frame (`Page.captureScreenshot` hangs), so that is no fix.
+
+What works: a popup of a windowless browser goes through the client's
+`on_before_popup`, where the helper supplies a windowless `WindowInfo`, its own
+client and the windowless browser settings. The new browser is a normal page
+target (listed by `Target.getTargets`, attachable, screencast-able, closable
+with `Target.closeTarget`) with the same view size as the first tab. So:
+
+* `window.open` and `target=_blank` open a new windowless tab, in the page's
+  own browser group unless `noopener`. They no longer load in the main frame.
+* `hermit-agent` opens its tabs with `window.open('about:blank', '_blank',
+  'noopener')` run (with a user gesture) in an existing tab, then finds the new
+  page target. It does this only when `SystemInfo.getInfo` shows the helper's
+  marker switch `--hermit-windowless-tabs` in the browser command line (passed
+  in headless and offscreen mode only); against any other browser, or when no
+  new target appears within 5 s, it falls back to `Target.createTarget`.
+* The helper tracks every windowless browser. The first one stays the one that
+  stdin messages (`navigate`, `resize`, input) and offscreen frames refer to;
+  when it closes the oldest remaining one takes over, and the helper exits when
+  the last one is closed.
+* Window mode is unchanged: real windows, popups as windows.
+
+The integration test `crates/hermit-mcp/tests/windowless.rs` starts the real
+helper with `DISPLAY` set, opens tabs through `hermit-agent`, screenshots and
+closes them, and checks with `xprop` that the helper owns no more top-level X
+windows than before (it prints a note and skips that check without a display
+or `xprop`).
+
+## Media and codecs
+
+Video that does not play in the helper has had two causes.
+
+1. **The official CEF build has no proprietary codecs.** The prebuilt
+   distribution the `cef` crate downloads (`cef-builds.spotifycdn.com`, built
+   without `proprietary_codecs`/`ffmpeg_branding=Chrome`, see CEF issue 3559)
+   cannot decode H.264 or AAC, and plays no HLS. Measured on the pinned build
+   with test media made by `ffmpeg`:
+
+   | Format | `canPlayType` / `MediaSource.isTypeSupported` | Official build | Codec build |
+   | --- | --- | --- | --- |
+   | MP4 H.264 + AAC (`avc1.42E01E, mp4a.40.2`) | `""` / false | `NotSupportedError`, `DEMUXER_ERROR_NO_SUPPORTED_STREAMS` | plays |
+   | AAC audio (`.m4a`) | `""` / false | `NotSupportedError` | plays |
+   | MSE with `avc1.42E01E` (fragmented MP4) | false | `addSourceBuffer` throws `NotSupportedError` | plays |
+   | HLS (`application/vnd.apple.mpegurl`, H.264/AAC TS) | `""` / false | `DEMUXER_ERROR_COULD_NOT_OPEN` | `"maybe"`, plays natively |
+   | WebM VP9 + Opus | `probably` / true | plays | plays |
+   | WebM VP8 + Vorbis | `probably` / true | plays | plays |
+   | AV1, Opus, MP3 | `probably` / true | not played | not played |
+   | HEVC | `""` / false | unsupported | unsupported (hardware only) |
+
+   Sites that serve only H.264 or HLS cannot play in the official build,
+   whatever the flags. (The report about pornhub.com was not reproduced against
+   the site itself; it fits this cause.) There is no
+   switch or separate `libffmpeg.so` to add the codecs: on Linux `libcef.so`
+   links FFmpeg statically, and Electron's or Discord's `libffmpeg.so` files
+   are for their own Chromium builds. A codec-enabled distribution of the same
+   CEF build (158.0.7, Chromium 158.0.8127.108, `proprietary_codecs=true
+   ffmpeg_branding="Chrome"`) is published by
+   [`anomalyco/cef-builds`](https://github.com/anomalyco/cef-builds), a
+   third-party GitHub Actions build (not by the CEF project); its `args.gn` is
+   next to the archive. Verified here: all rows above marked "plays" play with
+   it, with the unmodified `hermit` binary and no rebuild, since the CEF
+   version is identical.
+
+   ```sh
+   make cef-codecs                      # download, sha256-check, unpack to ~/.cache/hermit/cef-codecs/158.0.7
+   HERMIT_CEF_DIR=~/.cache/hermit/cef-codecs/158.0.7 hermit ...
+   ```
+
+   `make cef-codecs` pins the archive's SHA-256, which is the one the release
+   publishes, so it detects corruption, not a malicious release. The launcher
+   (`hermit_engine::launcher`, hence `hermit-mcp` and Oryn) turns
+   `HERMIT_CEF_DIR` into the first entry of the helper's `LD_LIBRARY_PATH`,
+   which beats the runpath baked into the binary, so `libcef.so` and its
+   resources come from there; started by hand, set `LD_LIBRARY_PATH` yourself.
+   Using the build is opt-in because it is third-party and because H.264, AAC
+   and HEVC are patent-encumbered in many countries: whoever ships it is
+   responsible for the licences. A first-party alternative is a Chromium/CEF
+   source build with those GN args (about half a day of CPU), which hermit does
+   not do.
+2. **Autoplay policy.** Chromium rejects an unmuted `play()` without a user
+   gesture with `NotAllowedError`, and the helper has no user. The helper now
+   passes `--autoplay-policy=no-user-gesture-required` (also with
+   `--allow-vendor-services`).
+
+Checked and not a cause: no audio device (Chromium falls back to a null sink
+and `currentTime` advances; checked with `--mute-audio`), windowless frame
+rate, and the privacy switches and features (none of them touches media). DRM
+video through Widevine/EME is a separate matter that was not tested: the CEF
+build ships no CDM. Headless and offscreen mode
+also pass `--mute-audio`, so a helper on the owner's desktop never makes sound;
+window mode keeps audio.
+
+Measurement recipe: serve a directory of `ffmpeg -f lavfi -i testsrc` outputs
+(`libx264 -profile:v baseline`, `libvpx-vp9`, HLS with `-f hls`), `Page.navigate`
+to a page that calls `document.createElement('video').canPlayType(...)`,
+`MediaSource.isTypeSupported(...)` and `play()` on each file, and read
+`video.error`, `readyState` and `currentTime` after three seconds.
+

@@ -18,6 +18,22 @@ pub const HELPER_ENV: &str = "HERMIT_HELPER";
 /// File name of the helper binary.
 pub const HELPER_NAME: &str = "hermit";
 
+/// Environment variable that names a directory holding another CEF runtime
+/// (for example the codec-enabled build of `make cef-codecs`). The helper
+/// is started with it first in `LD_LIBRARY_PATH`, which beats the runpath the
+/// binary was linked with, so `libcef.so` is taken from there.
+pub const CEF_DIR_ENV: &str = "HERMIT_CEF_DIR";
+
+/// Returns `LD_LIBRARY_PATH` with `dir` in front of the `existing` value.
+fn library_path_with(dir: &Path, existing: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let mut joined = dir.as_os_str().to_os_string();
+    if let Some(existing) = existing.filter(|value| !value.is_empty()) {
+        joined.push(":");
+        joined.push(existing);
+    }
+    joined
+}
+
 /// How long [`Helper::spawn`] waits for the `ready` message.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -241,12 +257,19 @@ impl Helper {
     /// [`READY_TIMEOUT`].
     pub fn spawn(options: HelperOptions) -> Result<Self> {
         let binary = find_helper(options.helper_path.as_deref())?;
-        let mut child = Command::new(&binary)
+        let mut command = Command::new(&binary);
+        command
             .args(options.to_cli().to_args())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
+            .stderr(Stdio::inherit());
+        if let Some(dir) = std::env::var_os(CEF_DIR_ENV).filter(|dir| !dir.is_empty()) {
+            command.env(
+                "LD_LIBRARY_PATH",
+                library_path_with(Path::new(&dir), std::env::var_os("LD_LIBRARY_PATH")),
+            );
+        }
+        let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(LauncherError::ExitedEarly)?;
         let (sender, messages) = mpsc::channel();
@@ -424,6 +447,16 @@ impl Drop for Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The codec build directory comes first in the library path, and the
+    /// existing value stays after it.
+    #[test]
+    fn cef_dir_is_prepended_to_the_library_path() {
+        let joined = library_path_with(Path::new("/c/cef"), Some("/a:/b".into()));
+        assert_eq!(joined, std::ffi::OsString::from("/c/cef:/a:/b"));
+        let alone = library_path_with(Path::new("/c/cef"), None);
+        assert_eq!(alone, std::ffi::OsString::from("/c/cef"));
+    }
 
     /// An explicit path that is not a file is an error naming the path.
     #[test]

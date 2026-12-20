@@ -340,7 +340,10 @@ log(...)                                 console.log is an alias
 ```
 
 `page` always means the browser's active tab; `browser.open` makes the new tab
-active; `browser.page(id)` gives the same methods bound to one tab. Action
+active (against a hermit helper in headless or offscreen mode the tab is a
+windowless browser opened with `window.open`, so no desktop window appears;
+against any other browser it is `Target.createTarget`; see
+[cef-runtime.md](cef-runtime.md)); `browser.page(id)` gives the same methods bound to one tab. Action
 methods resolve to `{message}` only, never a diff or a snapshot; failures
 throw ordinary exceptions (`try/catch` works). Inside a script, actions skip
 the snapshot/diff work and **defer their settle wait**: the wait (100 ms after

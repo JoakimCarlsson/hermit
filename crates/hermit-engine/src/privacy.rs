@@ -20,6 +20,22 @@ pub const PRIVACY_SWITCHES: &[&str] = &[
 /// Switches that are not about the network and are always passed.
 pub const BASE_SWITCHES: &[&str] = &["use-mock-keychain", "no-first-run"];
 
+/// Lets pages start media without a user gesture.
+///
+/// The helper has no user to click: an agent's click or a remote viewer's
+/// synthetic input would otherwise be the only way to start a video, and an
+/// unmuted `play()` is rejected with `NotAllowedError` until then. It is not
+/// about privacy, so it is passed with `--allow-vendor-services` too.
+pub const AUTOPLAY_SWITCH: (&str, &str) = ("autoplay-policy", "no-user-gesture-required");
+
+/// Marker switch of headless and offscreen runs.
+///
+/// Chromium ignores it. It shows in the browser command line that CDP's
+/// `SystemInfo.getInfo` returns, which is how `hermit-agent` learns that tabs
+/// must be opened with `window.open` (a windowless browser) instead of
+/// `Target.createTarget` (a desktop window).
+pub const WINDOWLESS_TABS_SWITCH: &str = "hermit-windowless-tabs";
+
 /// Chromium's on-device model performance probe and the value that skips it.
 ///
 /// Three minutes after start Chromium launches its on-device model service to
@@ -120,6 +136,11 @@ pub fn browser_switches(options: &CliOptions, has_display: bool) -> Vec<Switch> 
         ),
     ];
     switches.extend(BASE_SWITCHES.iter().map(|name| (*name, None)));
+    switches.push((AUTOPLAY_SWITCH.0, Some(AUTOPLAY_SWITCH.1.to_string())));
+    if options.mode != crate::cli::Mode::Window {
+        switches.push(("mute-audio", None));
+        switches.push((WINDOWLESS_TABS_SWITCH, None));
+    }
     if !options.allow_vendor_services {
         switches.extend(PRIVACY_SWITCHES.iter().map(|name| (*name, None)));
     }
@@ -277,6 +298,33 @@ mod tests {
         let windowed = browser_switches(&window, false);
         assert_eq!(find(&windowed, "ozone-platform"), None);
         assert_eq!(find(&windowed, "use-angle"), None);
+    }
+
+    /// Autoplay is always allowed; audio is muted and tabs are marked windowless
+    /// only outside window mode.
+    #[test]
+    fn media_and_windowless_switches_follow_the_mode() {
+        for allow_vendor_services in [false, true] {
+            let headless = CliOptions {
+                allow_vendor_services,
+                ..CliOptions::default()
+            };
+            let switches = browser_switches(&headless, true);
+            assert_eq!(
+                find(&switches, AUTOPLAY_SWITCH.0),
+                Some(&Some(AUTOPLAY_SWITCH.1.to_string()))
+            );
+            assert_eq!(find(&switches, "mute-audio"), Some(&None));
+            assert_eq!(find(&switches, WINDOWLESS_TABS_SWITCH), Some(&None));
+        }
+        let window = CliOptions {
+            mode: Mode::Window,
+            ..CliOptions::default()
+        };
+        let switches = browser_switches(&window, true);
+        assert_eq!(find(&switches, "mute-audio"), None);
+        assert_eq!(find(&switches, WINDOWLESS_TABS_SWITCH), None);
+        assert!(find(&switches, AUTOPLAY_SWITCH.0).is_some());
     }
 
     /// The Google API variables are set to `no` by default.

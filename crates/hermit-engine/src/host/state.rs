@@ -47,6 +47,8 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 thread_local! {
     /// The browser, only touched on the CEF UI thread.
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
+    /// Every open windowless browser, oldest first, only touched on the CEF UI thread.
+    static BROWSERS: RefCell<Vec<Browser>> = const { RefCell::new(Vec::new()) };
     /// The top-level window in window mode, only touched on the CEF UI thread.
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
 }
@@ -74,6 +76,48 @@ pub fn set_browser(browser: Option<Browser>) {
         shared().created.store(true, Ordering::SeqCst);
     }
     BROWSER.with(|slot| *slot.borrow_mut() = browser);
+}
+
+/// Registers a windowless browser; the oldest one still open is the primary
+/// browser that host messages and offscreen frames refer to. Call on the UI thread.
+pub fn add_browser(browser: Browser) {
+    shared().created.store(true, Ordering::SeqCst);
+    let primary_missing = BROWSER.with(|slot| slot.borrow().is_none());
+    if primary_missing {
+        BROWSER.with(|slot| *slot.borrow_mut() = Some(browser.clone()));
+    }
+    BROWSERS.with(|list| list.borrow_mut().push(browser));
+}
+
+/// Forgets a closed windowless browser and returns how many are left.
+///
+/// When the primary browser is the one that closed, the oldest remaining
+/// browser takes its place. Call on the UI thread.
+pub fn remove_browser(identifier: i32) -> usize {
+    let remaining = BROWSERS.with(|list| {
+        let mut list = list.borrow_mut();
+        list.retain(|browser| browser.identifier() != identifier);
+        list.clone()
+    });
+    BROWSER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_none_or(|browser| browser.identifier() == identifier)
+        {
+            *slot = remaining.first().cloned();
+        }
+    });
+    remaining.len()
+}
+
+/// Reports whether `identifier` is the primary browser; call on the UI thread.
+pub fn is_primary(identifier: i32) -> bool {
+    BROWSER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|browser| browser.identifier() == identifier)
+    })
 }
 
 /// Runs `action` with the browser if there is one; call on the UI thread.
@@ -125,14 +169,23 @@ pub fn request_shutdown(reason: &str) {
     ui::post(close_browser);
 }
 
-/// Closes the browser, or ends the message loop when there is none; UI thread only.
+/// Closes every browser, or ends the message loop when there is none; UI thread only.
 fn close_browser() {
-    let closed = with_browser(|browser| {
+    let listed = BROWSERS.with(|list| list.borrow().clone());
+    if listed.is_empty() {
+        let closed = with_browser(|browser| {
+            if let Some(host) = browser.host() {
+                host.close_browser(1);
+            }
+        });
+        if closed.is_none() {
+            quit_message_loop();
+        }
+        return;
+    }
+    for browser in &listed {
         if let Some(host) = browser.host() {
             host.close_browser(1);
         }
-    });
-    if closed.is_none() {
-        quit_message_loop();
     }
 }

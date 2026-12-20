@@ -27,6 +27,16 @@ pub struct TabInfo {
     pub active: bool,
 }
 
+/// Command line switch that marks a hermit helper in headless or offscreen
+/// mode, whose tabs are windowless; `SystemInfo.getInfo` shows it.
+const WINDOWLESS_TABS_SWITCH: &str = "--hermit-windowless-tabs";
+
+/// How many times to look for the tab a `window.open` created.
+const WINDOWLESS_OPEN_POLLS: usize = 50;
+
+/// Pause between two looks for the new tab.
+const WINDOWLESS_OPEN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Tab bookkeeping.
 #[derive(Default)]
 struct BrowserState {
@@ -36,6 +46,8 @@ struct BrowserState {
     active: Option<String>,
     /// Ids of the tabs this connection created, oldest first.
     created: Vec<String>,
+    /// Whether the browser opens windowless tabs for `window.open`, once known.
+    windowless_tabs: Option<bool>,
 }
 
 /// Starts a task feeding the browser's download events into `downloads`.
@@ -147,17 +159,111 @@ impl Browser {
     }
 
     /// Creates a blank page target and returns its id.
+    ///
+    /// A hermit helper in headless or offscreen mode creates the tab itself
+    /// as a windowless browser when a page opens it with `window.open`, while
+    /// `Target.createTarget` would make a desktop window; so against such a
+    /// helper the tab is opened from an existing page, and against any other
+    /// browser, or when that fails, through `Target.createTarget`.
     async fn create_target(&self) -> Result<String> {
+        let id = match self.open_windowless_target().await {
+            Some(id) => id,
+            None => self.create_target_by_cdp().await?,
+        };
+        lock(&self.state).created.push(id.clone());
+        Ok(id)
+    }
+
+    /// Creates a blank page target with `Target.createTarget`.
+    ///
+    /// # Errors
+    /// Fails when the browser refuses or returns no target id.
+    async fn create_target_by_cdp(&self) -> Result<String> {
         let r = self
             .cdp
             .send(None, "Target.createTarget", json!({"url": "about:blank"}))
             .await?;
-        let id = r["targetId"]
+        r["targetId"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| Error::Page("createTarget returned no target".into()))?;
-        lock(&self.state).created.push(id.clone());
-        Ok(id)
+            .ok_or_else(|| Error::Page("createTarget returned no target".into()))
+    }
+
+    /// Tells whether the browser is a hermit helper whose tabs are windowless,
+    /// by looking for [`WINDOWLESS_TABS_SWITCH`] in its command line; the
+    /// answer is asked once per connection.
+    async fn helper_opens_windowless_tabs(&self) -> bool {
+        if let Some(known) = lock(&self.state).windowless_tabs {
+            return known;
+        }
+        let known = match self.cdp.send(None, "SystemInfo.getInfo", json!({})).await {
+            Ok(info) => info["commandLine"]
+                .as_str()
+                .is_some_and(|line| line.contains(WINDOWLESS_TABS_SWITCH)),
+            Err(_) => false,
+        };
+        lock(&self.state).windowless_tabs = Some(known);
+        known
+    }
+
+    /// Opens a tab as a windowless browser by running `window.open` in an
+    /// existing page of a hermit helper, and returns the id of the new target.
+    ///
+    /// Returns `None` when the browser is not such a helper, no page can act
+    /// as the opener, or no new page target shows up in time; the caller then
+    /// falls back to `Target.createTarget`.
+    async fn open_windowless_target(&self) -> Option<String> {
+        if !self.helper_opens_windowless_tabs().await {
+            return None;
+        }
+        let before = self.page_targets().await.ok()?;
+        let known: Vec<String> = before
+            .iter()
+            .filter_map(|t| t["targetId"].as_str().map(str::to_string))
+            .collect();
+        let opener = known.first()?;
+        let attached = self
+            .cdp
+            .send(
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": opener, "flatten": true}),
+            )
+            .await
+            .ok()?;
+        let session = attached["sessionId"].as_str()?.to_string();
+        let opened = self
+            .cdp
+            .send(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({
+                    "expression": "void window.open('about:blank', '_blank', 'noopener')",
+                    "userGesture": true,
+                }),
+            )
+            .await;
+        let _ = self
+            .cdp
+            .send(
+                None,
+                "Target.detachFromTarget",
+                json!({"sessionId": session}),
+            )
+            .await;
+        opened.ok()?;
+        for _ in 0..WINDOWLESS_OPEN_POLLS {
+            let now = self.page_targets().await.ok()?;
+            let fresh = now
+                .iter()
+                .filter_map(|t| t["targetId"].as_str())
+                .find(|id| !known.iter().any(|k| k == id));
+            if let Some(id) = fresh {
+                return Some(id.to_string());
+            }
+            tokio::time::sleep(WINDOWLESS_OPEN_POLL).await;
+        }
+        None
     }
 
     /// Ids of the tabs this connection created that were not closed since.

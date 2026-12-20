@@ -67,6 +67,26 @@ fn windowless() -> bool {
     state::shared().options.mode != Mode::Window
 }
 
+/// Frame rate of windowless browsers in headless mode.
+const HEADLESS_FPS: i32 = 30;
+
+/// Frame rate of windowless browsers in offscreen mode.
+const OFFSCREEN_FPS: i32 = 60;
+
+/// Returns the settings of every windowless browser of this run: the frame
+/// rate follows the mode.
+pub fn windowless_settings() -> BrowserSettings {
+    let rate = if state::shared().options.mode == Mode::Offscreen {
+        OFFSCREEN_FPS
+    } else {
+        HEADLESS_FPS
+    };
+    BrowserSettings {
+        windowless_frame_rate: rate,
+        ..Default::default()
+    }
+}
+
 wrap_render_handler! {
     pub struct HermitRender;
 
@@ -113,7 +133,7 @@ wrap_render_handler! {
         /// Forwards a painted frame to the host in offscreen mode.
         fn on_paint(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             type_: PaintElementType,
             dirty_rects: Option<&[Rect]>,
             buffer: *const u8,
@@ -121,7 +141,10 @@ wrap_render_handler! {
             height: ::std::os::raw::c_int,
         ) {
             let state = state::shared();
-            let wanted = state.options.mode == Mode::Offscreen && type_ == PaintElementType::VIEW;
+            let primary = browser.is_some_and(|browser| state::is_primary(browser.identifier()));
+            let wanted = primary
+                && state.options.mode == Mode::Offscreen
+                && type_ == PaintElementType::VIEW;
             if !wanted || buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
@@ -210,42 +233,60 @@ wrap_life_span_handler! {
     pub struct HermitLifeSpan;
 
     impl LifeSpanHandler {
-        /// In windowless modes, opens popups in the main frame instead.
+        /// In windowless modes, opens every popup as one more windowless browser
+        /// with its own client, so that no popup ever becomes a desktop window.
         fn on_before_popup(
             &self,
-            browser: Option<&mut Browser>,
+            _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
-            target_url: Option<&CefString>,
+            _target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
             _user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             if !windowless() {
                 return 0;
             }
-            if let (Some(browser), Some(url)) = (browser, target_url)
-                && let Some(frame) = browser.main_frame()
-            {
-                frame.load_url(Some(url));
+            if let Some(window_info) = window_info {
+                *window_info = WindowInfo::default().set_as_windowless(0);
             }
-            1
+            if let Some(client) = client {
+                *client = Some(new_client());
+            }
+            if let Some(settings) = settings {
+                *settings = windowless_settings();
+            }
+            0
         }
 
         /// Remembers the new browser.
         fn on_after_created(&self, browser: Option<&mut Browser>) {
-            state::set_browser(browser.map(|browser| browser.clone()));
+            let Some(browser) = browser else { return };
+            if windowless() {
+                state::add_browser(browser.clone());
+            } else {
+                state::set_browser(Some(browser.clone()));
+            }
         }
 
-        /// Forgets the browser and ends the message loop.
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            state::set_browser(None);
+        /// Forgets the browser; ends the message loop with the last windowless
+        /// browser, or at once in window mode.
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if windowless() {
+                let identifier = browser.map_or(0, |browser| browser.identifier());
+                if state::remove_browser(identifier) > 0 {
+                    return;
+                }
+            } else {
+                state::set_browser(None);
+            }
             state::set_window(None);
             state::begin_shutdown("window");
             quit_message_loop();
