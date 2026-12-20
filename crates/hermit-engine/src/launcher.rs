@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 pub use crate::cli::Mode;
 use crate::cli::{CliOptions, DEFAULT_HEIGHT, DEFAULT_WIDTH};
-use crate::protocol::{self, HelperMessage, HostMessage, ProtocolError, Ready};
+use crate::protocol::{self, AdblockAllowlist, HelperMessage, HostMessage, ProtocolError, Ready};
 
 /// Environment variable that names the helper binary.
 pub const HELPER_ENV: &str = "HERMIT_HELPER";
@@ -120,6 +120,11 @@ pub struct HelperOptions {
     pub net_log: Option<PathBuf>,
     /// True to leave Chromium's vendor background services enabled.
     pub allow_vendor_services: bool,
+    /// False to turn the built-in ad and tracker blocker off; on by default.
+    pub adblock: bool,
+    /// Filter list files that replace the default downloaded lists (the
+    /// helper's `--adblock-list`); empty for the defaults.
+    pub adblock_lists: Vec<PathBuf>,
 }
 
 impl Default for HelperOptions {
@@ -135,6 +140,8 @@ impl Default for HelperOptions {
             helper_path: None,
             net_log: None,
             allow_vendor_services: false,
+            adblock: true,
+            adblock_lists: Vec::new(),
         }
     }
 }
@@ -153,6 +160,8 @@ impl HelperOptions {
             height: self.height,
             net_log: self.net_log.clone(),
             allow_vendor_services: self.allow_vendor_services,
+            adblock: self.adblock,
+            adblock_lists: self.adblock_lists.clone(),
         }
     }
 }
@@ -375,6 +384,21 @@ impl Helper {
         Ok(())
     }
 
+    /// Replaces the sites on which the helper's blocker does nothing.
+    ///
+    /// `sites` is the complete list (hosts such as `example.com`, which also
+    /// covers subdomains); an empty list clears it. The helper keeps it in memory
+    /// only, so send it again after starting a new helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LauncherError::Protocol`] when the pipe is closed or broken.
+    pub fn set_adblock_allowlist(&mut self, sites: &[String]) -> Result<()> {
+        self.send(&HostMessage::AdblockAllowlist(AdblockAllowlist {
+            sites: sites.to_vec(),
+        }))
+    }
+
     /// Waits for the next helper message; `None` once the helper closed its output.
     ///
     /// # Errors
@@ -491,12 +515,17 @@ mod tests {
             helper_path: None,
             net_log: Some(PathBuf::from("/n.json")),
             allow_vendor_services: true,
+            adblock: false,
+            adblock_lists: vec![PathBuf::from("/l.txt")],
         };
         let cli = options.to_cli();
         assert_eq!(cli.mode, Mode::Offscreen);
         assert_eq!(cli.profile, Some(PathBuf::from("/p")));
         assert_eq!(cli.net_log, Some(PathBuf::from("/n.json")));
         assert!(cli.allow_vendor_services);
+        assert!(!cli.adblock);
+        assert_eq!(cli.adblock_lists, vec![PathBuf::from("/l.txt")]);
+        assert!(HelperOptions::default().adblock);
         assert_eq!(cli.url, "https://a/");
         assert_eq!((cli.cdp_port, cli.width, cli.height), (5, 3, 4));
         assert_eq!(HelperOptions::default().to_cli().url, "about:blank");

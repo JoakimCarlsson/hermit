@@ -137,6 +137,18 @@ If the cache directory is moved after a build, either rebuild or set
   helper on `about:blank` contacts no host. `--allow-vendor-services` restores
   stock behaviour and `--net-log FILE` records Chromium's network log. See
   [privacy.md](privacy.md) for every item, what it breaks and how to measure.
+* Ad and tracker blocker (on by default, `--no-adblock` turns it off): the
+  client has a `RequestHandler` whose `get_resource_request_handler` returns a
+  `ResourceRequestHandler`; its `on_before_resource_load` (Chromium's IO
+  thread) cancels the requests Brave's `adblock` engine blocks, a `LoadHandler`
+  (`on_load_start`, UI thread) injects the cosmetic rules of every frame, and a
+  render process handler (`on_process_message_received`, renderer) reports the
+  class names and ids a frame uses. Popups get the same client, so windowless
+  popup tabs are covered. The filter lists are downloaded with a CEF
+  `UrlRequest`. The subprocess app now carries a render process handler, so
+  `execute_process` is given an app in renderer processes too. See
+  [adblock.md](adblock.md) for the design, what is and is not covered, and the
+  measurements, and [privacy.md](privacy.md) for the network contact.
 
 ## Tabs in headless and offscreen mode
 

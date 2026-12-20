@@ -18,9 +18,12 @@ use cef::{
     quit_message_loop, wrap_client, wrap_context_menu_handler, wrap_display_handler,
     wrap_life_span_handler, wrap_print_handler, wrap_render_handler,
 };
+use cef::{LoadHandler, ProcessId, ProcessMessage, RequestHandler};
 use hermit_engine::cli::Mode;
 use hermit_engine::protocol::{self, Cursor, HelperMessage, Title, UrlChange};
 
+use super::filter::{HermitLoads, HermitRequests, HermitResources};
+use super::scan;
 use super::state;
 
 /// Maps a CEF cursor type to a CSS cursor name.
@@ -282,6 +285,9 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if windowless() {
                 let identifier = browser.map_or(0, |browser| browser.identifier());
+                if let Some(blocker) = super::adblock::get() {
+                    blocker.forget(identifier);
+                }
                 if state::remove_browser(identifier) > 0 {
                     return;
                 }
@@ -343,6 +349,8 @@ wrap_client! {
         life_span: LifeSpanHandler,
         context_menu: ContextMenuHandler,
         print: PrintHandler,
+        request: RequestHandler,
+        load: LoadHandler,
     }
 
     impl Client {
@@ -371,10 +379,36 @@ wrap_client! {
         fn print_handler(&self) -> Option<PrintHandler> {
             windowless().then(|| self.print.clone())
         }
+
+        /// Returns the request handler, which routes requests through the blocker.
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.request.clone())
+        }
+
+        /// Returns the load handler, which injects cosmetic rules.
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load.clone())
+        }
+
+        /// Passes the renderer's answers to the cosmetic scan.
+        fn on_process_message_received(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            match (browser, frame, message) {
+                (Some(browser), Some(frame), Some(message)) => {
+                    i32::from(scan::on_answer(browser, frame, message))
+                }
+                _ => 0,
+            }
+        }
     }
 }
 
-/// Builds the client with all five handlers.
+/// Builds the client with all its handlers.
 pub fn new_client() -> Client {
     HermitClient::new(
         HermitRender::new(),
@@ -382,5 +416,7 @@ pub fn new_client() -> Client {
         HermitLifeSpan::new(),
         HermitContextMenu::new(),
         HermitPrint::new(),
+        HermitRequests::new(HermitResources::new()),
+        HermitLoads::new(),
     )
 }

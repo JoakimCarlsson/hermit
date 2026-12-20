@@ -134,7 +134,9 @@ pub fn apply(message: HostMessage) {
                     HostMessage::MouseWheel(message) => mouse_wheel(&host, message),
                     HostMessage::Key(message) => host.send_key_event(Some(&key_event(&message))),
                     HostMessage::Focus(message) => host.set_focus(i32::from(message.focused)),
-                    HostMessage::Navigate(_) | HostMessage::Shutdown => {}
+                    HostMessage::Navigate(_)
+                    | HostMessage::Shutdown
+                    | HostMessage::AdblockAllowlist(_) => {}
                 }
             });
         }

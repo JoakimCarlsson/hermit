@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! cargo run -p hermit-engine --example netlog_hosts -- \
-//!     [--secs 45] [--url about:blank] [--allow-vendor-services] [--keep-log FILE]
+//!     [--secs 45] [--url about:blank] [--allow-vendor-services] [--adblock]
+//!     [--keep-log FILE]
 //! ```
 //!
 //! Starts the helper headless on a fresh scratch profile under
@@ -13,6 +14,11 @@
 //! has them. The scratch profile and the log are deleted afterwards unless
 //! `--keep-log` names a place for the log. Exits with status 3 when any host
 //! was contacted, so it can gate a check.
+//!
+//! The ad blocker is off for the measurement, since it downloads its filter
+//! lists from `easylist.to` and `ublockorigin.github.io` (see `docs/privacy.md`);
+//! `--adblock` turns it on and shows that contact, with `HERMIT_CACHE_DIR`
+//! pointing at an empty directory so the lists are fetched.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -33,6 +39,8 @@ struct Args {
     url: String,
     /// True to start the helper with the vendor services left on.
     allow_vendor_services: bool,
+    /// True to run with the ad blocker on.
+    adblock: bool,
     /// Where to keep the raw log, `None` to delete it.
     keep_log: Option<PathBuf>,
 }
@@ -47,6 +55,7 @@ fn parse_args() -> Outcome<Args> {
         secs: 45,
         url: "about:blank".into(),
         allow_vendor_services: false,
+        adblock: false,
         keep_log: None,
     };
     let mut rest = std::env::args().skip(1);
@@ -57,6 +66,7 @@ fn parse_args() -> Outcome<Args> {
             "--url" => args.url = value()?,
             "--keep-log" => args.keep_log = Some(PathBuf::from(value()?)),
             "--allow-vendor-services" => args.allow_vendor_services = true,
+            "--adblock" => args.adblock = true,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -92,6 +102,7 @@ fn collect(args: &Args, root: &Path) -> Outcome<String> {
         url: Some(args.url.clone()),
         net_log: Some(log.clone()),
         allow_vendor_services: args.allow_vendor_services,
+        adblock: args.adblock,
         ..HelperOptions::default()
     })?;
     eprintln!("helper ready after {} ms", started.elapsed().as_millis());

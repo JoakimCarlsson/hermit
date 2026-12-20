@@ -16,7 +16,7 @@ to `<profile>/hermit-cef.log`. Rust hosts can use `hermit_engine::launcher` and
 ```
 hermit [--mode headless|window|offscreen] [--cdp-port N] [--profile DIR]
        [--url URL] [--width N] [--height N] [--net-log FILE]
-       [--allow-vendor-services]
+       [--allow-vendor-services] [--no-adblock] [--adblock-list FILE]...
 ```
 
 | Flag | Default | Meaning |
@@ -28,6 +28,8 @@ hermit [--mode headless|window|offscreen] [--cdp-port N] [--profile DIR]
 | `--width`, `--height` | `1280`, `800` | Page view size in pixels (window size in window mode). |
 | `--net-log` | off | Write Chromium's network log (JSON, complete after shutdown) to `FILE`; used to measure which hosts the browser contacts. |
 | `--allow-vendor-services` | off | Keep Chromium's vendor background services (component updates, network time, optimization guide, ...). Without it they are disabled; see [privacy.md](privacy.md). Takes no value. |
+| `--no-adblock` | off (blocker on) | Turn the built-in ad and tracker blocker off. Takes no value. See [adblock.md](adblock.md). |
+| `--adblock-list` | the downloaded lists | Use this filter list file instead of the downloaded EasyList, EasyPrivacy and uBlock Origin lists; repeatable; nothing is downloaded. |
 
 `--flag=value` is accepted too (except for `--allow-vendor-services`, which takes no value). `-h`/`--help` prints usage to stdout and exits
 (before the protocol starts). Exit status: 0 after a clean shutdown, 1 for a
@@ -61,6 +63,7 @@ ignored by the reference decoder.
 | `0x04` | `title` | JSON |
 | `0x05` | `url` | JSON |
 | `0x06` | `closed` | JSON |
+| `0x07` | `blocked` | JSON, only with the blocker on |
 
 **`ready`** is the first message, sent once CDP answers and the browser exists
 (the helper's writer holds back every other message, such as an early `url`,
@@ -104,6 +107,8 @@ offscreen mode when the page changes the cursor.
 
 **`url`**: `{"url":"https://example.com/"}`, the address of the main frame.
 
+**`blocked`**: `{"tabs":[{"tab":3,"url":"https://example.com/","blocked":12}]}`, the requests the blocker cancelled in every tab it has seen a page request for. `tab` is Chromium's browser id (stable while the tab lives, not a CDP target id), `url` the address of the tab's top-level document the count belongs to (match it with the CDP target's `url`, ignoring the fragment), `blocked` the number of *distinct* blocked addresses since that document was requested (the page and its preload scanner often ask twice). Sent when any count changed, at most twice a second, and again after a navigation resets one. Never sent with `--no-adblock`.
+
 **`closed`**: `{"reason":"shutdown"}`, the last message. Reasons: `shutdown`
 (host message), `stdin-eof`, `signal` (SIGINT, SIGTERM or SIGHUP), `window`
 (the user closed the window), `error`. The helper exits right after it.
@@ -120,6 +125,7 @@ offscreen mode when the page changes the cursor.
 | `0x86` | `focus` | JSON |
 | `0x87` | `navigate` | JSON |
 | `0x88` | `shutdown` | empty |
+| `0x89` | `adblock_allowlist` | JSON |
 
 All modes accept `navigate` and `shutdown`. The input messages are meant for
 offscreen mode; do not send input to the helper in window mode (the native
@@ -145,6 +151,7 @@ window gets real input from the desktop).
 * **`focus`**: `{"focused":true}`.
 * **`navigate`**: `{"url":"https://example.org/"}`.
 * **`shutdown`**: no payload (length 0). Closes the browser and exits.
+* **`adblock_allowlist`**: `{"sites":["example.com","news.example.org"]}`, the *complete* list of sites on which the blocker does nothing, replacing the previous one (an empty list clears it). Entries are hosts (a URL or `*.host` is reduced to its host, case ignored); an entry covers the host and every subdomain, so `example.com` covers `www.example.com`. A page on an allowed site gets neither network blocking nor cosmetic filtering, from the next request on; reload to undo what was already hidden. The helper keeps the list in memory only: the embedder owns it and sends it again to every helper it starts. Ignored with `--no-adblock`. `Helper::set_adblock_allowlist` sends it from Rust.
 
 Modifier bits (the `modifiers` field):
 
@@ -190,6 +197,12 @@ helper.shutdown()?;
 `PATH`. Dropping a `Helper` shuts the child down. Depend on the crate with
 `default-features = false` to get `protocol` and `launcher` without linking
 libcef.
+
+`HelperOptions::adblock` (default `true`) and `HelperOptions::adblock_lists`
+mirror `--no-adblock` and `--adblock-list`; `Helper::set_adblock_allowlist(&mut
+self, &[String])` sends the `adblock_allowlist` message. A host that reads
+`HelperMessage::Blocked` gets the per-tab blocked counts (see
+[adblock.md](adblock.md)).
 
 A runnable example that starts the helper, loads a page, evaluates JavaScript
 and takes a CDP screenshot is `crates/hermit-engine/examples/shot.rs`:

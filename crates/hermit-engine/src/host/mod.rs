@@ -1,10 +1,14 @@
 //! The CEF-linked half of the helper: everything the `hermit` binary does.
 
+mod adblock;
 mod app;
+mod fetch;
+mod filter;
 mod handlers;
 mod input;
 mod prefs;
 mod process;
+mod scan;
 mod state;
 mod storage;
 mod ui;
@@ -28,7 +32,7 @@ use hermit_engine::cdp;
 use hermit_engine::cli::{CliOptions, Mode, Parsed, USAGE};
 use hermit_engine::paths::libcef_dir_from_maps;
 use hermit_engine::privacy;
-use hermit_engine::protocol::{self, HelperMessage, PROTOCOL_VERSION, Ready};
+use hermit_engine::protocol::{self, HelperMessage, HostMessage, PROTOCOL_VERSION, Ready};
 use hermit_engine::writer::Output;
 
 use state::{Shared, ViewSize};
@@ -67,7 +71,12 @@ pub fn main() -> ExitCode {
 
 /// Runs a renderer, GPU or utility process until CEF is done with it.
 fn run_subprocess(args: &Args) -> ExitCode {
-    let code = execute_process(Some(args.as_main_args()), None, std::ptr::null_mut());
+    let mut app = scan::new_subprocess_app();
+    let code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
     ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILURE))
 }
 
@@ -123,6 +132,9 @@ fn announce_ready(port: u16) {
             return;
         }
     };
+    if let Some(blocker) = adblock::get() {
+        let _ = blocker.wait_loaded(adblock::LOAD_WAIT);
+    }
     let size = shared.view.lock().map(|view| *view);
     let (width, height) = size.map_or((0, 0), |view| (view.width, view.height));
     shared.output.send(HelperMessage::Ready(Ready {
@@ -141,6 +153,11 @@ fn announce_ready(port: u16) {
 fn read_commands(mut input: fs::File) {
     loop {
         match protocol::read_host(&mut input) {
+            Ok(Some(HostMessage::AdblockAllowlist(list))) => {
+                if let Some(blocker) = adblock::get() {
+                    blocker.set_allowlist(&list.sites);
+                }
+            }
             Ok(Some(message)) => ui::post(move || input::apply(message)),
             Ok(None) => break,
             Err(error) => {
@@ -200,6 +217,7 @@ fn run_browser(args: &Args, options: CliOptions) -> ExitCode {
         stopping: AtomicBool::new(false),
         created: AtomicBool::new(false),
     });
+    adblock::install(&options);
     let mut cef_app = app::new_app();
     execute_process(
         Some(args.as_main_args()),
@@ -228,6 +246,7 @@ fn run_browser(args: &Args, options: CliOptions) -> ExitCode {
     thread::spawn(move || announce_ready(port));
     run_message_loop();
     shutdown();
+    adblock::print_statistics();
     output.finish();
     ExitCode::SUCCESS
 }

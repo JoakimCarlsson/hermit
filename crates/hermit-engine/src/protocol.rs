@@ -34,6 +34,8 @@ pub const TYPE_TITLE: u8 = 0x04;
 pub const TYPE_URL: u8 = 0x05;
 /// Message type byte of the helper-to-host `closed` message.
 pub const TYPE_CLOSED: u8 = 0x06;
+/// Message type byte of the helper-to-host `blocked` message.
+pub const TYPE_BLOCKED: u8 = 0x07;
 
 /// Message type byte of the host-to-helper `resize` message.
 pub const TYPE_RESIZE: u8 = 0x81;
@@ -51,6 +53,8 @@ pub const TYPE_FOCUS: u8 = 0x86;
 pub const TYPE_NAVIGATE: u8 = 0x87;
 /// Message type byte of the host-to-helper `shutdown` message.
 pub const TYPE_SHUTDOWN: u8 = 0x88;
+/// Message type byte of the host-to-helper `adblock_allowlist` message.
+pub const TYPE_ADBLOCK_ALLOWLIST: u8 = 0x89;
 
 /// Modifier bit: shift is held.
 pub const MOD_SHIFT: u32 = 1;
@@ -164,6 +168,25 @@ pub struct UrlChange {
 pub struct Closed {
     /// Why the helper is going away, such as `shutdown`, `stdin-eof` or `window`.
     pub reason: String,
+}
+
+/// One tab's entry in the `blocked` message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabBlocked {
+    /// Chromium's browser id of the tab, stable while the tab lives.
+    pub tab: i32,
+    /// Address of the tab's top-level document the count belongs to.
+    pub url: String,
+    /// Requests the blocker cancelled since that document was requested.
+    pub blocked: u64,
+}
+
+/// Payload of the `blocked` message: the counters of every tab, sent when any
+/// of them changed, at most twice a second.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocked {
+    /// One entry per tab the blocker has seen a document request for.
+    pub tabs: Vec<TabBlocked>,
 }
 
 /// An axis-aligned rectangle in pixels.
@@ -318,6 +341,8 @@ pub enum HelperMessage {
     Url(UrlChange),
     /// The helper is shutting down; nothing follows.
     Closed(Closed),
+    /// How many requests the blocker cancelled in each tab (only with the blocker on).
+    Blocked(Blocked),
 }
 
 /// Mouse button of a `mouse_button` message.
@@ -441,6 +466,15 @@ pub struct Navigate {
     pub url: String,
 }
 
+/// Payload of the `adblock_allowlist` message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdblockAllowlist {
+    /// The complete list of sites on which nothing is blocked: hosts such as
+    /// `example.com`, which also covers `www.example.com` and every other
+    /// subdomain. Replaces the previous list; empty clears it.
+    pub sites: Vec<String>,
+}
+
 /// A message sent by the host to the helper.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostMessage {
@@ -458,6 +492,8 @@ pub enum HostMessage {
     Focus(Focus),
     /// Load an address.
     Navigate(Navigate),
+    /// Replace the sites on which the blocker is off.
+    AdblockAllowlist(AdblockAllowlist),
     /// Close the browser and exit.
     Shutdown,
 }
@@ -493,6 +529,7 @@ impl HelperMessage {
             Self::Title(value) => (TYPE_TITLE, json(value)),
             Self::Url(value) => (TYPE_URL, json(value)),
             Self::Closed(value) => (TYPE_CLOSED, json(value)),
+            Self::Blocked(value) => (TYPE_BLOCKED, json(value)),
         }
     }
 
@@ -511,6 +548,7 @@ impl HelperMessage {
             TYPE_TITLE => Ok(Self::Title(parse(payload)?)),
             TYPE_URL => Ok(Self::Url(parse(payload)?)),
             TYPE_CLOSED => Ok(Self::Closed(parse(payload)?)),
+            TYPE_BLOCKED => Ok(Self::Blocked(parse(payload)?)),
             other => Err(ProtocolError::UnknownType(other)),
         }
     }
@@ -529,6 +567,7 @@ impl HostMessage {
             Self::Focus(value) => (TYPE_FOCUS, json(value)),
             Self::Navigate(value) => (TYPE_NAVIGATE, json(value)),
             Self::Shutdown => (TYPE_SHUTDOWN, Vec::new()),
+            Self::AdblockAllowlist(value) => (TYPE_ADBLOCK_ALLOWLIST, json(value)),
         }
     }
 
@@ -548,6 +587,7 @@ impl HostMessage {
             TYPE_FOCUS => Ok(Self::Focus(parse(payload)?)),
             TYPE_NAVIGATE => Ok(Self::Navigate(parse(payload)?)),
             TYPE_SHUTDOWN => Ok(Self::Shutdown),
+            TYPE_ADBLOCK_ALLOWLIST => Ok(Self::AdblockAllowlist(parse(payload)?)),
             other => Err(ProtocolError::UnknownType(other)),
         }
     }
@@ -718,6 +758,13 @@ mod tests {
             HelperMessage::Closed(Closed {
                 reason: "shutdown".into(),
             }),
+            HelperMessage::Blocked(Blocked {
+                tabs: vec![TabBlocked {
+                    tab: 3,
+                    url: "https://example.com/".into(),
+                    blocked: 12,
+                }],
+            }),
         ];
         for message in messages {
             assert_eq!(helper_round_trip(&message), message);
@@ -764,6 +811,9 @@ mod tests {
             HostMessage::Focus(Focus { focused: true }),
             HostMessage::Navigate(Navigate {
                 url: "https://example.org/".into(),
+            }),
+            HostMessage::AdblockAllowlist(AdblockAllowlist {
+                sites: vec!["example.com".into(), "news.example.org".into()],
             }),
             HostMessage::Shutdown,
         ];

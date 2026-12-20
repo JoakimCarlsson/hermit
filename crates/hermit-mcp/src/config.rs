@@ -28,6 +28,9 @@ BROWSER:
     --allow-vendor-services
                          keep Chromium's vendor background services (default: off); ignored with --cdp
     --net-log FILE       write Chromium's network log to FILE; ignored with --cdp
+    --no-adblock         turn the helper's built-in ad and tracker blocker off (default: on); ignored with --cdp
+    --adblock-list FILE  use this filter list instead of the downloaded EasyList and uBlock lists
+                         (repeatable, no downloads); ignored with --cdp
 
 TOOLS:
     --tools PROFILE      full (default): every tool listed; run: only `run` and `read_output` listed
@@ -68,6 +71,10 @@ pub struct LaunchOptions {
     pub allow_vendor_services: bool,
     /// File receiving the helper's network log.
     pub net_log: Option<PathBuf>,
+    /// False to turn the helper's ad and tracker blocker off.
+    pub adblock: bool,
+    /// Filter list files that replace the default downloaded lists.
+    pub adblock_lists: Vec<PathBuf>,
 }
 
 /// A fully parsed command line.
@@ -173,6 +180,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
     let mut download_dir = None;
     let mut allow_vendor_services = false;
     let mut net_log = None;
+    let mut adblock = true;
+    let mut adblock_lists = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
@@ -195,6 +204,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
             "--download-dir" => download_dir = Some(PathBuf::from(value_of(&arg, &mut args)?)),
             "--allow-vendor-services" => allow_vendor_services = true,
             "--net-log" => net_log = Some(PathBuf::from(value_of(&arg, &mut args)?)),
+            "--no-adblock" => adblock = false,
+            "--adblock-list" => adblock_lists.push(PathBuf::from(value_of(&arg, &mut args)?)),
             _ => {
                 if let Some(port) = arg.strip_prefix("--http=") {
                     let port = port.parse::<u16>().map_err(|_| ConfigError::BadValue {
@@ -218,6 +229,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
             helper,
             allow_vendor_services,
             net_log,
+            adblock,
+            adblock_lists,
         }),
     };
     Ok(Command::Serve(Config {
@@ -252,6 +265,8 @@ mod tests {
                 helper: None,
                 allow_vendor_services: false,
                 net_log: None,
+                adblock: true,
+                adblock_lists: Vec::new(),
             })
         );
         assert_eq!(config.tools, Profile::Full);
@@ -304,6 +319,8 @@ mod tests {
                 helper: Some("/bin/hermit".into()),
                 allow_vendor_services: false,
                 net_log: None,
+                adblock: true,
+                adblock_lists: Vec::new(),
             })
         );
     }
@@ -332,6 +349,29 @@ mod tests {
             parse(args("--tools nope")),
             Err(ConfigError::BadValue { .. })
         ));
+    }
+
+    /// The blocker is on by default; `--no-adblock` and `--adblock-list` change it.
+    #[test]
+    fn adblock_options() {
+        let launch = |line: &str| match parse(args(line)).unwrap() {
+            Command::Serve(Config {
+                source: BrowserSource::Launch(launch),
+                ..
+            }) => launch,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(launch("").adblock);
+        let off = launch("--no-adblock --adblock-list /a.txt --adblock-list /b.txt");
+        assert!(!off.adblock);
+        assert_eq!(
+            off.adblock_lists,
+            vec![PathBuf::from("/a.txt"), PathBuf::from("/b.txt")]
+        );
+        assert_eq!(
+            parse(args("--adblock-list")),
+            Err(ConfigError::MissingValue("--adblock-list".into()))
+        );
     }
 
     /// Bad input is reported precisely.

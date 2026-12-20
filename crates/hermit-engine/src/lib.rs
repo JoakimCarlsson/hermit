@@ -6,6 +6,7 @@
 //! helper itself (which links CEF) is the `hermit` binary, built with the
 //! default `cef` feature.
 
+pub mod adblock;
 pub mod cdp;
 pub mod cli;
 pub mod launcher;

@@ -7,7 +7,8 @@ build = "build.rs"
 
 [features]
 default = ["cef"]
-cef = ["dep:cef", "dep:cef-dll-sys", "dep:libc"]
+cef = ["dep:cef", "dep:cef-dll-sys", "dep:libc", "adblock"]
+adblock = ["dep:adblock"]
 
 [lib]
 path = "src/lib.rs"
@@ -30,6 +31,7 @@ name = "startup_time"
 path = "examples/startup_time.rs"
 
 [dependencies]
+adblock = { workspace = true, optional = true }
 cef = { workspace = true, optional = true }
 cef-dll-sys = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }

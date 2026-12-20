@@ -32,6 +32,8 @@ struct Args {
     profile: Option<PathBuf>,
     /// True to leave the vendor services on.
     allow_vendor_services: bool,
+    /// False to start the helper without the ad and tracker blocker.
+    adblock: bool,
 }
 
 /// Parses the command line of this tool.
@@ -45,6 +47,7 @@ fn parse_args() -> Outcome<Args> {
         mode: Mode::Headless,
         profile: None,
         allow_vendor_services: false,
+        adblock: true,
     };
     let mut rest = std::env::args().skip(1);
     while let Some(flag) = rest.next() {
@@ -54,6 +57,7 @@ fn parse_args() -> Outcome<Args> {
             "--mode" => args.mode = value()?.parse()?,
             "--profile" => args.profile = Some(PathBuf::from(value()?)),
             "--allow-vendor-services" => args.allow_vendor_services = true,
+            "--no-adblock" => args.adblock = false,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -71,6 +75,7 @@ fn one_run(args: &Args, profile: &Path) -> Outcome<(Duration, Duration)> {
         mode: args.mode,
         profile_dir: Some(profile.to_path_buf()),
         allow_vendor_services: args.allow_vendor_services,
+        adblock: args.adblock,
         ..HelperOptions::default()
     })?;
     let ready = started.elapsed();

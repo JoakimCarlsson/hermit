@@ -51,6 +51,7 @@ fn login_with_hermit_helper() {
     let mut client = McpClient::spawn(&[
         "--helper".into(),
         helper_path().display().to_string(),
+        "--no-adblock".into(),
         "--profile".into(),
         profile.display().to_string(),
     ]);

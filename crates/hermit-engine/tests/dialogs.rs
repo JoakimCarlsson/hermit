@@ -262,6 +262,7 @@ impl Session {
             width: 800,
             height: 600,
             helper_path: Some(PathBuf::from(env!("CARGO_BIN_EXE_hermit"))),
+            adblock: false,
             ..HelperOptions::default()
         })
         .unwrap();

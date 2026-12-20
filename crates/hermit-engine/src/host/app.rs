@@ -15,7 +15,7 @@ use hermit_engine::cli::{CliOptions, Mode};
 use hermit_engine::privacy::{self, Switch};
 
 use super::state;
-use super::{handlers, prefs, storage, views};
+use super::{fetch, handlers, prefs, storage, views};
 
 /// Returns the Chromium switches (name, optional value) for the browser process.
 pub fn browser_switches(options: &CliOptions) -> Vec<Switch> {
@@ -55,6 +55,9 @@ wrap_browser_process_handler! {
                 prefs::apply_and_report();
             }
             storage::keep_cookies_flushed();
+            if options.adblock && options.adblock_lists.is_empty() {
+                fetch::start();
+            }
             match options.mode {
                 Mode::Window => views::open_window(&options.url, options.width, options.height),
                 Mode::Headless | Mode::Offscreen => open_windowless(),

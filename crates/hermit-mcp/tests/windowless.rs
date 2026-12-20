@@ -44,6 +44,7 @@ fn opened_tabs_get_no_desktop_window() {
         mode: Mode::Headless,
         profile_dir: Some(profile.clone()),
         helper_path: Some(helper_path()),
+        adblock: false,
         ..HelperOptions::default()
     })
     .expect("start the helper");

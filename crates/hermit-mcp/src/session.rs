@@ -104,6 +104,8 @@ async fn spawn_helper(options: LaunchOptions) -> Result<Helper, String> {
         helper_path: options.helper,
         net_log: options.net_log,
         allow_vendor_services: options.allow_vendor_services,
+        adblock: options.adblock,
+        adblock_lists: options.adblock_lists,
         ..HelperOptions::default()
     };
     tokio::task::spawn_blocking(move || Helper::spawn(helper_options))
@@ -135,6 +137,8 @@ mod tests {
             helper: Some("/nonexistent/hermit".into()),
             allow_vendor_services: false,
             net_log: None,
+            adblock: true,
+            adblock_lists: Vec::new(),
         }));
         let error = session.tools().await.err().expect("must fail");
         assert!(error.contains("cannot start"), "{error}");

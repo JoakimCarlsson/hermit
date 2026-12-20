@@ -73,6 +73,7 @@ fn options(mode: Mode, profile: &ScratchProfile) -> HelperOptions {
         width: 800,
         height: 600,
         helper_path: Some(helper_binary()),
+        adblock: false,
         ..HelperOptions::default()
     }
 }
@@ -233,6 +234,7 @@ fn offscreen_delivers_frames_of_the_requested_size() {
 fn sigterm_closes_the_helper_cleanly() {
     let profile = ScratchProfile::new("sigterm");
     let mut child = Command::new(helper_binary())
+        .arg("--no-adblock")
         .arg("--profile")
         .arg(profile.path())
         .stdin(Stdio::piped())
@@ -259,6 +261,7 @@ fn sigterm_closes_the_helper_cleanly() {
 fn stdin_eof_shuts_the_helper_down() {
     let profile = ScratchProfile::new("eof");
     let mut child = Command::new(helper_binary())
+        .arg("--no-adblock")
         .arg("--profile")
         .arg(profile.path())
         .stdin(Stdio::piped())
@@ -312,6 +315,7 @@ fn right_click_fires_contextmenu_without_menu_errors() {
     let profile = ScratchProfile::new("contextmenu");
     let stderr_path = scratch_root().join(format!("engine-test-{}-menu.err", std::process::id()));
     let mut child = Command::new(helper_binary())
+        .arg("--no-adblock")
         .arg("--profile")
         .arg(profile.path())
         .stdin(Stdio::piped())

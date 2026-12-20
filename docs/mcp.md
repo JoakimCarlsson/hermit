@@ -23,7 +23,7 @@ sampling or server-sent events, switching to `rmcp` is a contained change in
 ```
 hermit-mcp [--http [PORT]] [--tools full|run] [--download-dir DIR]
            [--cdp ENDPOINT | --mode headless|window --profile DIR --helper PATH
-            --allow-vendor-services --net-log FILE]
+            --allow-vendor-services --net-log FILE --no-adblock --adblock-list FILE]
 ```
 
 | Flag | Meaning |
@@ -38,6 +38,8 @@ hermit-mcp [--http [PORT]] [--tools full|run] [--download-dir DIR]
 | `--helper PATH` | The `hermit` helper binary. Default: `$HERMIT_HELPER`, next to the executable, then `PATH`. Ignored with `--cdp`. |
 | `--allow-vendor-services` | Keep Chromium's vendor background services enabled; by default the helper contacts no host but the pages' own. See [privacy.md](privacy.md). Ignored with `--cdp`. |
 | `--net-log FILE` | Write Chromium's network log (JSON) to `FILE`, to check what a session contacts. Ignored with `--cdp`. |
+| `--no-adblock` | Turn the helper's built-in ad and tracker blocker off. It is on by default: it cancels requests that EasyList, EasyPrivacy and uBlock Origin's lists block, hides leftover ad containers and downloads those lists in the background; see [adblock.md](adblock.md) and, for the one network contact it adds, [privacy.md](privacy.md). Ignored with `--cdp`. |
+| `--adblock-list FILE` | Use this filter list file (Adblock Plus / uBlock Origin syntax) instead of the downloaded lists; repeatable. Nothing is downloaded then. Ignored with `--cdp`. |
 
 ### Browser lifecycle
 

@@ -127,6 +127,11 @@ pub struct CliOptions {
     pub net_log: Option<PathBuf>,
     /// True to leave Chromium's vendor background services enabled.
     pub allow_vendor_services: bool,
+    /// False to turn the ad and tracker blocker off (`--no-adblock`); on by default.
+    pub adblock: bool,
+    /// Filter list files (`--adblock-list FILE`, repeatable). When not empty they
+    /// replace the default downloaded lists and nothing is downloaded.
+    pub adblock_lists: Vec<PathBuf>,
 }
 
 impl Default for CliOptions {
@@ -141,6 +146,8 @@ impl Default for CliOptions {
             height: DEFAULT_HEIGHT,
             net_log: None,
             allow_vendor_services: false,
+            adblock: true,
+            adblock_lists: Vec::new(),
         }
     }
 }
@@ -159,6 +166,9 @@ OPTIONS:
   --height N                        view height in pixels (default 800)
   --net-log FILE                    write Chromium's network log (JSON) to FILE
   --allow-vendor-services           keep Chromium's vendor background services (default: off)
+  --no-adblock                      turn the ad and tracker blocker off (default: on)
+  --adblock-list FILE               use this filter list file instead of the downloaded
+                                    EasyList and uBlock lists; repeatable, no downloads
   -h, --help                        print this text
 ";
 
@@ -214,6 +224,11 @@ impl CliOptions {
                     None => options.allow_vendor_services = true,
                     Some(value) => return Err(CliError::BadValue { flag, value }),
                 },
+                "--no-adblock" => match inline {
+                    None => options.adblock = false,
+                    Some(value) => return Err(CliError::BadValue { flag, value }),
+                },
+                "--adblock-list" => options.adblock_lists.push(PathBuf::from(take(&mut rest)?)),
                 _ => return Err(CliError::UnknownFlag(flag)),
             }
         }
@@ -251,6 +266,13 @@ impl CliOptions {
         }
         if self.allow_vendor_services {
             args.push("--allow-vendor-services".into());
+        }
+        if !self.adblock {
+            args.push("--no-adblock".into());
+        }
+        for list in &self.adblock_lists {
+            args.push("--adblock-list".into());
+            args.push(list.to_string_lossy().into_owned());
         }
         args
     }
@@ -302,6 +324,8 @@ mod tests {
                 height: 480,
                 net_log: None,
                 allow_vendor_services: false,
+                adblock: true,
+                adblock_lists: Vec::new(),
             })
         );
     }
@@ -383,8 +407,40 @@ mod tests {
             height: 20,
             net_log: Some(PathBuf::from("/n/log.json")),
             allow_vendor_services: true,
+            adblock: false,
+            adblock_lists: vec![PathBuf::from("/l/a.txt"), PathBuf::from("/l/b c.txt")],
         };
         let parsed = CliOptions::parse(options.to_args()).unwrap();
         assert_eq!(parsed, Parsed::Run(options));
+    }
+
+    /// The blocker is on by default; `--no-adblock` turns it off and
+    /// `--adblock-list` collects files in order.
+    #[test]
+    fn adblock_flags_parse() {
+        let Parsed::Run(defaults) = CliOptions::parse(args("")).unwrap() else {
+            panic!("expected a run");
+        };
+        assert!(defaults.adblock);
+        assert!(defaults.adblock_lists.is_empty());
+        let Parsed::Run(options) = CliOptions::parse(args(
+            "--no-adblock --adblock-list /a.txt --adblock-list=/b.txt",
+        ))
+        .unwrap() else {
+            panic!("expected a run");
+        };
+        assert!(!options.adblock);
+        assert_eq!(
+            options.adblock_lists,
+            vec![PathBuf::from("/a.txt"), PathBuf::from("/b.txt")]
+        );
+        assert!(matches!(
+            CliOptions::parse(args("--no-adblock=1")),
+            Err(CliError::BadValue { .. })
+        ));
+        assert_eq!(
+            CliOptions::parse(args("--adblock-list")),
+            Err(CliError::MissingValue("--adblock-list".into()))
+        );
     }
 }

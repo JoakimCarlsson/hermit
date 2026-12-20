@@ -7,8 +7,16 @@ environment variables that unmodified CEF supports. Nothing is patched.
 
 `--allow-vendor-services` (helper flag; `HelperOptions::allow_vendor_services`
 in the launcher) turns every item below off again and gives stock behaviour.
-Page traffic is never touched: a site can load anything it likes, including
-Google sign-in, Fonts, reCAPTCHA and Maps. hermit blocks no host by name.
+The vendor-service items never touch page traffic: a site can load anything it
+likes, including Google sign-in, Fonts, reCAPTCHA and Maps, and with
+`--allow-vendor-services` and without the ad blocker hermit blocks no host by
+name.
+
+The built-in ad and tracker blocker is the exception to "contacts no host
+but the pages' own": see [Filter list downloads](#filter-list-downloads-ad-and-tracker-blocker)
+below. The measurements and tests on this page run with it off
+(`--no-adblock`), which is what the `netlog_hosts` example and the integration
+tests do.
 
 ## Measured result
 
@@ -109,11 +117,57 @@ request was seen carrying `key=no` before its feature was disabled).
 
 ### Blocked hosts
 
-None. After the items above nothing vendor-related remains in the net-log, so
-no request handler is installed. A CEF resource request handler would also see
-only requests made for pages, not the browser-internal ones the list above
-removes, so it could not have replaced them. `google.com`, `gstatic.com` and
-`googleapis.com` are deliberately never blocked.
+None of the vendor items blocks a host by name: after them nothing
+vendor-related remains in the net-log, and `google.com`, `gstatic.com` and
+`googleapis.com` are deliberately never blocked. The *page* traffic is a
+different matter: the built-in ad and tracker blocker (on by default, see
+[Filter list downloads](#filter-list-downloads-ad-and-tracker-blocker) and
+[adblock.md](adblock.md)) installs a CEF resource request handler that cancels
+page requests matching EasyList, EasyPrivacy and uBlock Origin's lists. That
+handler sees only requests made for pages, not the browser-internal ones the
+list above removes, so it could not have replaced them.
+
+## Filter list downloads (ad and tracker blocker)
+
+The one outbound contact the helper adds of its own accord. "Contacts no host
+but the pages' own" holds with `--no-adblock` or `--adblock-list FILE`; with
+the default blocker the helper also fetches its filter lists:
+
+| Host | What | URL |
+| --- | --- | --- |
+| `easylist.to` | EasyList, EasyPrivacy | `/easylist/easylist.txt`, `/easylist/easyprivacy.txt` |
+| `ublockorigin.github.io` | uBlock Origin's filters and unbreak lists (GitHub Pages) | `/uAssets/filters/filters.txt`, `/uAssets/filters/unbreak.txt` |
+
+* **When**: in the background, after CEF started (start-up never waits for
+  it), for each list that is missing from `~/.cache/hermit/adblock/` or older
+  than 4 days; after that the helper looks again every 6 hours (every hour after
+  a failure), so a helper that runs for weeks refetches each list about every
+  4 to 4.25 days. A fresh machine therefore makes four requests on its first
+  start, about 4.5 MB in total (`easylist.txt` 2.2 MB, `easyprivacy.txt`
+  1.5 MB, the uBlock lists 0.74 MB), then four again after four days of cache
+  age, and nothing in between. The first run is unfiltered until they arrive.
+* **How**: Chromium's own `URLRequest` in the browser process, GET over
+  HTTPS, no cookies, HTTP cache bypassed, Chromium's default request headers.
+  It therefore goes through the helper's proxy
+  configuration: an embedder that sets `http_proxy` / `https_proxy` (Oryn
+  does, for its private-address guard) or passes `--proxy-server` sees these
+  downloads go through its proxy like any page request, and they appear in the
+  `--net-log`. There is no other HTTP client in the helper.
+* **What is sent**: nothing but the GET (no identifier, no list of sites you
+  visit). The lists are matched locally; no URL you load is ever sent anywhere.
+* **Failure**: a failed, empty, HTML or oversized (over 64 MiB) answer keeps
+  the old file and is retried after an hour; with no cached list the helper
+  just stays unfiltered.
+* **Off**: `--no-adblock` (`HelperOptions::adblock = false`, `hermit-mcp
+  --no-adblock`) starts no download and no handler; `--adblock-list FILE`
+  uses your own files and downloads nothing.
+* **Measured** (`netlog_hosts --adblock`, empty cache, 45 s, `about:blank`):
+  2 hosts and 4 URL requests, all in the first second: `easylist.to` (2:
+  `easylist.txt`, `easyprivacy.txt`) and `ublockorigin.github.io` (2:
+  `filters.txt`, `unbreak.txt`); 3 031 net-log events in 45 s, against 18 and
+  no host with the blocker off. `netlog_hosts` runs with the blocker off
+  unless given `--adblock`.
+
 
 ## What breaks
 

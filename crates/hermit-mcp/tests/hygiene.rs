@@ -55,6 +55,7 @@ fn helper_mode_exits_cleanly_after_opening_tabs() {
     let mut client = McpClient::spawn(&[
         "--helper".into(),
         helper_path().display().to_string(),
+        "--no-adblock".into(),
         "--profile".into(),
         profile.display().to_string(),
     ]);
