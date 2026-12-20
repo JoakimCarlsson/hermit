@@ -94,7 +94,8 @@ Protocol revisions `2025-06-18`, `2025-03-26` and `2024-11-05` are accepted;
 Unknown methods return `-32601`, malformed JSON `-32700`, bad shapes `-32600`,
 and an unknown tool or malformed `tools/call` parameters `-32602`.
 
-Tool results: the response text is one `text` content block (ending in the
+Tool results: the response text is one `text` content block (page-derived text
+fenced by `UNTRUSTED_PAGE_CONTENT` markers, see agent.md, and ending in the
 `[~N tokens]` footer); `screenshot` adds an `image` block (`image/png`,
 base64). Failures of the tool itself (bad ref, timeout, browser unreachable)
 are results with `isError: true`, not JSON-RPC errors.

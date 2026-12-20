@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Env, ref_in};
+use common::{Env, ref_in, unfenced};
 use hermit_agent::cdp::resolve_endpoint;
 use hermit_agent::tools::estimate_tokens;
 use hermit_agent::{Error, Profile, ToolOptions, ToolSet};
@@ -251,7 +251,7 @@ async fn navigate_snapshot_is_capped() {
     assert!(r.text.len() < 16_500, "{} bytes", r.text.len());
     assert!(r.text.contains("button \"button number 0\""), "{}", r.text);
     assert!(!r.text.contains("button number 1499"), "{}", r.text);
-    let note = r.text.lines().rev().nth(1).unwrap();
+    let note = r.text.lines().rev().nth(2).unwrap();
     assert!(
         note.contains("lines (~") && note.contains("omitted"),
         "{note}"
@@ -299,8 +299,9 @@ async fn diff_modes() {
         .await
         .unwrap();
     check_tokens(&nav.text, nav.tokens);
-    let body = nav.text.lines().next().unwrap();
-    assert_eq!(nav.text.lines().count(), 2, "{}", nav.text);
+    let inner = unfenced(&nav.text);
+    let body = inner.lines().next().unwrap();
+    assert_eq!(inner.lines().count(), 2, "{inner}");
     assert!(body.starts_with("ok: navigated to "), "{body}");
     assert!(
         body.contains("; +") && body.contains(" -0 lines; url: "),
@@ -314,9 +315,7 @@ async fn diff_modes() {
         .await
         .unwrap();
     assert!(
-        hover
-            .text
-            .starts_with(&format!("ok: hovered {submit}; no change\n[~")),
+        unfenced(&hover.text).starts_with(&format!("ok: hovered {submit}; no change\n[~")),
         "{}",
         hover.text
     );
@@ -327,11 +326,9 @@ async fn diff_modes() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        fill.text.lines().next().unwrap(),
-        format!("ok: filled {user}")
-    );
-    assert_eq!(fill.text.lines().count(), 2, "{}", fill.text);
+    let inner = unfenced(&fill.text);
+    assert_eq!(inner.lines().next().unwrap(), format!("ok: filled {user}"));
+    assert_eq!(inner.lines().count(), 2, "{inner}");
     let pass = ref_in(&snap.text, "textbox \"Password\"");
     tools
         .call(
@@ -344,7 +341,7 @@ async fn diff_modes() {
         .call("click", json!({"ref": submit, "diff": "summary"}))
         .await
         .unwrap();
-    let line = click.text.lines().next().unwrap();
+    let line = unfenced(&click.text).lines().next().unwrap().to_string();
     assert!(
         line.starts_with(&format!("ok: clicked {submit}; +")),
         "{line}"
@@ -360,7 +357,8 @@ async fn diff_modes() {
         .call("run", json!({"script": "return 1", "diff": "none"}))
         .await
         .unwrap();
-    assert_eq!(run.text.lines().next().unwrap(), "result: 1");
-    assert_eq!(run.text.lines().count(), 2, "{}", run.text);
+    let inner = unfenced(&run.text);
+    assert_eq!(inner.lines().next().unwrap(), "result: 1");
+    assert_eq!(inner.lines().count(), 2, "{inner}");
     env.close().await;
 }

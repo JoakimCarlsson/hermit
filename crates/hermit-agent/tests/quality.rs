@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Env, ref_in};
+use common::{Env, ref_in, unfenced};
 use hermit_agent::{SnapshotOptions, ToolOptions, ToolSet};
 use serde_json::json;
 
@@ -21,7 +21,7 @@ async fn text_of(tools: &ToolSet, selector: &str) -> String {
         .call("read", json!({"selector": selector}))
         .await
         .unwrap();
-    r.text.lines().next().unwrap().to_string()
+    unfenced(&r.text).lines().next().unwrap().to_string()
 }
 
 /// Interactive snapshots list clickable elements that have no role, by their

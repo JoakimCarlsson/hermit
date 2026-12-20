@@ -255,6 +255,24 @@ impl Env {
     }
 }
 
+/// Drops the fence header and end marker lines of a response, keeping the
+/// body and the token footer.
+pub fn unfenced(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].starts_with("[UNTRUSTED_PAGE_CONTENT nonce="),
+        "{text}"
+    );
+    let end = lines.len() - 2;
+    assert!(
+        lines[end].starts_with("[END_UNTRUSTED_PAGE_CONTENT nonce="),
+        "{text}"
+    );
+    let mut kept = lines[1..end].to_vec();
+    kept.push(lines[end + 1]);
+    kept.join("\n")
+}
+
 /// Finds the ref (`eN`) of the first snapshot line containing `needle`.
 pub fn ref_in(snapshot: &str, needle: &str) -> String {
     let line = snapshot

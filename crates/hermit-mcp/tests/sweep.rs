@@ -63,7 +63,7 @@ impl Sweep {
     /// Returns the text of the status line the page shows under `prefix`.
     fn status(&mut self, prefix: &str) -> String {
         let reply = self.ok("grep", json!({"pattern": prefix, "over": "text"}));
-        reply.text.lines().next().unwrap_or_default().to_string()
+        reply.text.lines().nth(1).unwrap_or_default().to_string()
     }
 }
 
@@ -272,7 +272,11 @@ fn reading_and_page_tools() {
     assert!(text.text.contains("Sweep"), "{}", text.text);
     assert!(text.text.contains("cut at 120"), "{}", text.text);
     let md = s.ok("read", json!({"format": "markdown", "max_chars": 300}));
-    assert!(md.text.starts_with("# Sweep"), "{}", md.text);
+    assert!(
+        md.text.lines().nth(1).unwrap().starts_with("# Sweep"),
+        "{}",
+        md.text
+    );
     assert!(
         md.text.contains("[Go to login](/login.html)"),
         "{}",
@@ -285,7 +289,11 @@ fn reading_and_page_tools() {
         list.text
     );
     let part = s.ok("read", json!({"selector": "#counted"}));
-    assert!(part.text.starts_with("Count 0"), "{}", part.text);
+    assert!(
+        part.text.lines().nth(1).unwrap().starts_with("Count 0"),
+        "{}",
+        part.text
+    );
 
     let title = s.ok("evaluate", json!({"js": "document.title + ':' + (1 + 2)"}));
     assert!(title.text.contains("\"Sweep:3\""), "{}", title.text);
@@ -326,7 +334,7 @@ fn reading_and_page_tools() {
         "{}",
         summary.text
     );
-    assert!(summary.text.len() < 200, "{}", summary.text);
+    assert!(summary.text.len() < 500, "{}", summary.text);
     let none = s.ok("click", json!({"ref": count, "diff": "none"}));
     assert!(!none.text.contains("diff:"), "{}", none.text);
     let default = s.ok("click", json!({"ref": count}));

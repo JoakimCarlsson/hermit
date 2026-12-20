@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Env, ref_in, scratch_dir};
+use common::{Env, ref_in, scratch_dir, unfenced};
 use hermit_agent::tools::estimate_tokens;
 use hermit_agent::{Error, RunOptions, ToolOptions, ToolSet, run};
 use serde_json::json;
@@ -37,7 +37,7 @@ async fn grep_snapshot_lines_carry_usable_refs() {
         .unwrap();
     check_tokens(&hit.text, hit.tokens);
     assert!(
-        hit.text.starts_with("- button \"Log in\" [ref=e"),
+        unfenced(&hit.text).starts_with("- button \"Log in\" [ref=e"),
         "{}",
         hit.text
     );
@@ -81,7 +81,8 @@ async fn grep_text_limit_and_errors() {
         .call("grep", json!({"pattern": "^row", "over": "text"}))
         .await
         .unwrap();
-    let lines: Vec<&str> = default.text.lines().collect();
+    let default_text = unfenced(&default.text);
+    let lines: Vec<&str> = default_text.lines().collect();
     assert_eq!(lines.len(), 102, "{}", default.text);
     assert_eq!(lines[0], "row 0");
     assert!(
@@ -96,14 +97,19 @@ async fn grep_text_limit_and_errors() {
         )
         .await
         .unwrap();
-    let first = limited.text.lines().next().unwrap();
+    let limited_text = unfenced(&limited.text);
+    let first = limited_text.lines().next().unwrap();
     assert_eq!(first.chars().count(), 301, "{first}");
     assert!(first.ends_with('…'));
     let none = tools
         .call("grep", json!({"pattern": "zzz", "over": "text"}))
         .await
         .unwrap();
-    assert!(none.text.starts_with("no match"), "{}", none.text);
+    assert!(
+        unfenced(&none.text).starts_with("no match"),
+        "{}",
+        none.text
+    );
     for bad in [
         json!({"pattern": "("}),
         json!({"pattern": "a", "over": "dom"}),
@@ -133,7 +139,8 @@ async fn read_formats() {
         .call("read", json!({"format": "markdown"}))
         .await
         .unwrap();
-    let body = &md.text;
+    let md_text = unfenced(&md.text);
+    let body = &md_text;
     assert!(body.contains("# The Article"), "{body}");
     assert!(body.contains("## List"), "{body}");
     assert!(
@@ -185,7 +192,11 @@ async fn read_formats() {
         .call("read", json!({"selector": "#side", "format": "markdown"}))
         .await
         .unwrap();
-    assert!(side.text.starts_with("Side note\n[~"), "{}", side.text);
+    assert!(
+        unfenced(&side.text).starts_with("Side note\n[~"),
+        "{}",
+        side.text
+    );
     let cut = tools.call("read", json!({"max_chars": 10})).await.unwrap();
     assert!(cut.text.contains("… cut at 10 characters"), "{}", cut.text);
     let missing = tools.call("read", json!({"selector": "#nope"})).await;
@@ -238,7 +249,7 @@ async fn evaluate_returns_json() {
         .unwrap();
     check_tokens(&r.text, r.tokens);
     assert!(
-        r.text.starts_with("{\"n\":3,\"title\":\"Basic\"}\n[~"),
+        unfenced(&r.text).starts_with("{\"n\":3,\"title\":\"Basic\"}\n[~"),
         "{}",
         r.text
     );
@@ -247,7 +258,7 @@ async fn evaluate_returns_json() {
         .await
         .unwrap();
     assert!(
-        promised.text.starts_with("\"later\"\n"),
+        unfenced(&promised.text).starts_with("\"later\"\n"),
         "{}",
         promised.text
     );
@@ -327,7 +338,11 @@ async fn click_at_coordinates() {
         .call("read", json!({"selector": "#ptout"}))
         .await
         .unwrap();
-    assert!(text.text.starts_with("clicked at 350,220"), "{}", text.text);
+    assert!(
+        unfenced(&text.text).starts_with("clicked at 350,220"),
+        "{}",
+        text.text
+    );
     for bad in [json!({"x": 1}), json!({})] {
         assert!(matches!(
             tools.call("click", bad).await,
@@ -360,7 +375,11 @@ async fn drag_between_elements() {
         .call("read", json!({"selector": "#dragout"}))
         .await
         .unwrap();
-    assert!(out.text.starts_with("mouse dropped"), "{}", out.text);
+    assert!(
+        unfenced(&out.text).starts_with("mouse dropped"),
+        "{}",
+        out.text
+    );
     let src = ref_in(&snap.text, "text \"Drag me\"");
     let dst = ref_in(&snap.text, "text \"Drop here\"");
     tools
@@ -372,7 +391,7 @@ async fn drag_between_elements() {
         .await
         .unwrap();
     assert!(
-        out.text.starts_with("html5 dropped payload"),
+        unfenced(&out.text).starts_with("html5 dropped payload"),
         "{}",
         out.text
     );
@@ -408,7 +427,11 @@ async fn upload_files() {
         .call("read", json!({"selector": "#fileinfo"}))
         .await
         .unwrap();
-    assert!(info.text.starts_with("a.txt:5,b.txt:2"), "{}", info.text);
+    assert!(
+        unfenced(&info.text).starts_with("a.txt:5,b.txt:2"),
+        "{}",
+        info.text
+    );
     let missing = tools
         .call(
             "upload",
