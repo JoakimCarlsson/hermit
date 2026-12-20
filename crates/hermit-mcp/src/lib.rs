@@ -16,6 +16,7 @@ pub mod session;
 pub mod stdio;
 
 use config::{Config, Transport};
+use hermit_agent::ToolOptions;
 use rpc::Server;
 
 /// Serves MCP until the transport ends or SIGINT/SIGTERM arrives, then stops
@@ -28,7 +29,11 @@ pub async fn run(config: Config) -> io::Result<()> {
     let server = Arc::new(Server::configured(
         config.source,
         config.tools,
-        config.download_dir,
+        ToolOptions {
+            download_dir: config.download_dir,
+            record_dir: config.record_dir,
+            ..ToolOptions::default()
+        },
     ));
     let result = tokio::select! {
         result = serve_transport(Arc::clone(&server), config.transport) => result,

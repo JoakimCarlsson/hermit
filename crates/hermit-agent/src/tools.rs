@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ use crate::handoff::HandoffOptions;
 use crate::output::{INLINE_LIMIT, OutputStore, READ_INLINE, SNAPSHOT_INLINE};
 use crate::page::LOADING_NOTE;
 use crate::page::Page;
+use crate::record::{REDACTED, Recorder, Step, redact_args};
 use crate::sandbox::{self, RunOptions};
 use crate::settle::SettleKind;
 use crate::snapshot::SnapshotOptions;
@@ -64,6 +65,10 @@ pub struct ToolOptions {
     /// Directory downloads and PDFs are saved in; `~/.cache/hermit/downloads`
     /// when `None`. Applied by [`ToolSet::connect_with`].
     pub download_dir: Option<PathBuf>,
+    /// Directory receiving this client's session recording (`steps.jsonl`
+    /// and screenshots, see [`crate::record`]); nothing is recorded when
+    /// `None`.
+    pub record_dir: Option<PathBuf>,
 }
 
 /// The agent's tools bound to one browser.
@@ -73,6 +78,8 @@ pub struct ToolSet {
     browser: Browser,
     /// Store for oversized outputs.
     store: Arc<OutputStore>,
+    /// Writes the session recording, when one was asked for.
+    recorder: Option<Arc<Recorder>>,
 }
 
 /// Estimates tokens as UTF-8 bytes divided by 3, rounded up.
@@ -489,6 +496,7 @@ impl ToolSet {
         ToolSet {
             browser,
             store: Arc::new(store),
+            recorder: options.record_dir.map(|dir| Arc::new(Recorder::new(dir))),
         }
     }
 
@@ -510,12 +518,107 @@ impl ToolSet {
         definitions::definitions(profile)
     }
 
-    /// Calls a tool by name with a JSON arguments object.
+    /// Calls a tool by name with a JSON arguments object. With a recording
+    /// directory configured, every call is also written as a step; a
+    /// recording failure is logged and never fails the call.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] for unknown tools or malformed
     /// arguments and the action's own error otherwise.
     pub async fn call(&self, name: &str, args: Value) -> Result<ToolResponse> {
+        let Some(recorder) = &self.recorder else {
+            return self.dispatch(name, args).await;
+        };
+        let args = if args.is_null() { json!({}) } else { args };
+        let tab = args.get("tab").and_then(Value::as_str).map(str::to_string);
+        let secret = self.types_secret(name, &args, tab.as_deref()).await;
+        let started = SystemTime::now();
+        let timer = Instant::now();
+        let result = self.dispatch(name, args.clone()).await;
+        let ms = u64::try_from(timer.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (ok, mut text) = match &result {
+            Ok(response) => (true, response.text.clone()),
+            Err(error) => (false, error.to_string()),
+        };
+        if secret {
+            for key in ["text", "value"] {
+                if let Some(typed) = args
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                {
+                    text = text.replace(typed, REDACTED);
+                }
+            }
+        }
+        let image = result.as_ref().ok().and_then(|r| r.image.clone());
+        let (url, title, png) = self.observe(name, tab.as_deref(), image).await;
+        let step = Step {
+            tool: name,
+            args: redact_args(&args, secret),
+            started,
+            ms,
+            ok,
+            result: &text,
+            url,
+            title,
+            png,
+        };
+        if let Err(error) = recorder.write(step) {
+            eprintln!("hermit-agent: cannot record {name}: {error}");
+        }
+        result
+    }
+
+    /// Whether `name` types or fills into a credential field, judged before
+    /// the call changes the page.
+    async fn types_secret(&self, name: &str, args: &Value, tab: Option<&str>) -> bool {
+        if name != "type" && name != "fill" {
+            return false;
+        }
+        let reference = args.get("ref").and_then(Value::as_str);
+        match self.browser.page(tab).await {
+            Ok(page) => page.is_secret_field(reference).await,
+            Err(_) => true,
+        }
+    }
+
+    /// The URL, title and screenshot of the acting tab after a call; nothing
+    /// for tools that do not act on a page. A `screenshot` call's own image
+    /// is reused.
+    async fn observe(
+        &self,
+        name: &str,
+        tab: Option<&str>,
+        image: Option<Vec<u8>>,
+    ) -> (Option<String>, Option<String>, Option<Vec<u8>>) {
+        let acts = PAGE_TOOLS.contains(&name) && name != "tab_list";
+        if !acts && name != "screenshot" {
+            return (None, None, None);
+        }
+        let Ok(page) = self.browser.page(tab).await else {
+            return (None, None, None);
+        };
+        let url = page.url().await.ok();
+        let title = page
+            .eval("document.title")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+        let png = match image {
+            Some(png) => Some(png),
+            None if acts => page.screenshot(false).await.ok(),
+            None => None,
+        };
+        (url, title, png)
+    }
+
+    /// Runs one tool; [`ToolSet::call`] wraps it with the recording.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] for unknown tools or malformed
+    /// arguments and the action's own error otherwise.
+    async fn dispatch(&self, name: &str, args: Value) -> Result<ToolResponse> {
         let args = if args.is_null() { json!({}) } else { args };
         let tab = args.get("tab").and_then(Value::as_str).map(str::to_string);
         let mut image = None;

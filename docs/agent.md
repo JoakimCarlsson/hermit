@@ -416,6 +416,10 @@ log("logged in");
 return { url: await page.url(), welcome: await page.find({ role: "heading", name: "Welcome" }) };
 ```
 
+## Session recording
+
+`ToolOptions::record_dir` turns on recording for a `ToolSet`: every `call` appends a step to `steps.jsonl` in that directory and saves a screenshot of the acting tab after calls that act on a page (`record::Recorder`). `record::write_replay(dir)` writes the self-contained `index.html` viewer. The format and redaction are described in [mcp.md](mcp.md#watch-and-replay) and [privacy.md](privacy.md#session-recordings).
+
 ## Output store
 
 Any `run` result longer than **30 000 UTF-8 bytes** is stored in memory

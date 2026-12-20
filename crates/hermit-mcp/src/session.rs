@@ -1,6 +1,5 @@
 //! The browser behind the server: attached over CDP, or started on first use.
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use hermit_agent::{ToolOptions, ToolSet};
@@ -8,6 +7,7 @@ use hermit_engine::launcher::{Helper, HelperOptions};
 use tokio::sync::OnceCell;
 
 use crate::config::{BrowserSource, LaunchOptions};
+use crate::rpc::session_id;
 
 /// A lazily started browser and the default client of it.
 ///
@@ -25,26 +25,28 @@ pub struct Session {
     tools: OnceCell<ToolSet>,
     /// The helper this session started, if any.
     helper: Mutex<Option<Helper>>,
-    /// Download directory handed to the tools; their default when `None`.
-    download_dir: Option<PathBuf>,
+    /// Options handed to every client's tools: the download directory and
+    /// the directory holding one recording folder per client.
+    options: ToolOptions,
 }
 
 impl Session {
     /// Creates a session; nothing is started yet.
     #[must_use]
     pub fn new(source: BrowserSource) -> Session {
-        Session::with_download_dir(source, None)
+        Session::with_options(source, ToolOptions::default())
     }
 
-    /// Creates a session whose downloads and PDFs go to `download_dir`.
+    /// Creates a session whose clients use `options`; with a `record_dir`,
+    /// each client records into `record_dir/<its id>`.
     #[must_use]
-    pub fn with_download_dir(source: BrowserSource, download_dir: Option<PathBuf>) -> Session {
+    pub fn with_options(source: BrowserSource, options: ToolOptions) -> Session {
         Session {
             source,
             endpoint: OnceCell::new(),
             tools: OnceCell::new(),
             helper: Mutex::new(None),
-            download_dir,
+            options,
         }
     }
 
@@ -58,22 +60,27 @@ impl Session {
     /// Returns a message when the helper cannot start or the CDP endpoint
     /// cannot be reached.
     pub async fn tools(&self) -> Result<&ToolSet, String> {
-        self.tools.get_or_try_init(|| self.client()).await
+        self.tools
+            .get_or_try_init(|| async {
+                let id = session_id();
+                self.client(&id).await
+            })
+            .await
     }
 
-    /// Connects a new client to the browser, starting the helper when
-    /// needed. The client owns the tabs it opens and sees no others unless
-    /// it adopts them.
+    /// Connects a new client, named `id` in the recording directory, to the
+    /// browser, starting the helper when needed. The client owns the tabs it
+    /// opens and sees no others unless it adopts them.
     ///
     /// # Errors
     ///
     /// Returns a message when the helper cannot start or the CDP endpoint
     /// cannot be reached.
-    pub async fn client(&self) -> Result<ToolSet, String> {
+    pub async fn client(&self, id: &str) -> Result<ToolSet, String> {
         let endpoint = self.endpoint.get_or_try_init(|| self.start()).await?;
         let options = ToolOptions {
-            download_dir: self.download_dir.clone(),
-            ..ToolOptions::default()
+            record_dir: self.options.record_dir.as_ref().map(|dir| dir.join(id)),
+            ..self.options.clone()
         };
         ToolSet::connect_with(endpoint, options)
             .await

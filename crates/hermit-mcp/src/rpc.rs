@@ -4,10 +4,9 @@
 //! and send back what it returns.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use hermit_agent::{Profile, ToolSet};
+use hermit_agent::{Profile, ToolOptions, ToolSet};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
@@ -80,7 +79,7 @@ fn tool_error(message: &str) -> Value {
 
 /// A fresh unguessable session id: 32 hex digits from two randomly keyed
 /// standard hashers.
-fn session_id() -> String {
+pub(crate) fn session_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let part = || {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -108,19 +107,15 @@ impl Server {
     /// Creates a server; the browser is started on the first tool call.
     #[must_use]
     pub fn new(source: BrowserSource) -> Server {
-        Server::configured(source, Profile::Full, None)
+        Server::configured(source, Profile::Full, ToolOptions::default())
     }
 
-    /// Creates a server listing the tools of `profile` and saving downloads
-    /// in `download_dir`; the browser is started on the first tool call.
+    /// Creates a server listing the tools of `profile` whose clients use
+    /// `options`; the browser is started on the first tool call.
     #[must_use]
-    pub fn configured(
-        source: BrowserSource,
-        profile: Profile,
-        download_dir: Option<PathBuf>,
-    ) -> Server {
+    pub fn configured(source: BrowserSource, profile: Profile, options: ToolOptions) -> Server {
         Server {
-            session: Session::with_download_dir(source, download_dir),
+            session: Session::with_options(source, options),
             clients: std::sync::Mutex::new(HashMap::new()),
             profile,
             calls: Mutex::new(()),
@@ -293,7 +288,10 @@ impl Server {
             None => None,
         };
         let tools = match &slot {
-            Some(cell) => cell.get_or_try_init(|| self.session.client()).await,
+            Some(cell) => {
+                cell.get_or_try_init(|| self.session.client(client.unwrap_or_default()))
+                    .await
+            }
             None => self.session.tools().await,
         };
         let tools = match tools {
@@ -433,7 +431,7 @@ mod tests {
         let server = Server::configured(
             BrowserSource::Attach("http://127.0.0.1:1".into()),
             Profile::Run,
-            None,
+            ToolOptions::default(),
         );
         let reply = send(
             &server,

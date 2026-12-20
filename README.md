@@ -4,7 +4,7 @@ A Chromium-based browser stack in Rust for AI agents. It drives an unmodified CE
 
 ## Ways to use it
 - **Rust library**: depend on `hermit-engine` and `hermit-agent`.
-- **MCP**: run `hermit-mcp` to expose the browser tools over MCP (stdio, or HTTP on `127.0.0.1` with `--http`). It starts the `hermit` helper itself, or attaches to any browser with `--cdp`; `--tools run` lists a single `run` tool instead of all 25. Copy-paste configuration for common MCP clients is in [docs/mcp.md](docs/mcp.md).
+- **MCP**: run `hermit-mcp` to expose the browser tools over MCP (stdio, or HTTP on `127.0.0.1` with `--http`). It starts the `hermit` helper itself, or attaches to any browser with `--cdp`; `--tools run` lists a single `run` tool instead of all 25. `--record DIR` writes each session's steps and screenshots to `DIR/<session-id>/` (off by default, secrets redacted) and `hermit-mcp replay DIR/<session-id>` turns them into a local `index.html` viewer ([privacy](docs/privacy.md#session-recordings)). Copy-paste configuration for common MCP clients is in [docs/mcp.md](docs/mcp.md).
 - **Helper process**: run the `hermit` binary as a separate browser process. By default it contacts no host but the pages' own ([docs/privacy.md](docs/privacy.md)).
 
 ## Crates

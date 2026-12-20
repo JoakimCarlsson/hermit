@@ -35,6 +35,11 @@ BROWSER:
 TOOLS:
     --tools PROFILE      full (default): every tool listed; run: only `run` and `read_output` listed
     --download-dir DIR   where downloads and PDFs are saved (default ~/.cache/hermit/downloads)
+    --record DIR         record every session into DIR/<session-id>/ (steps.jsonl and screenshots, default: off)
+
+REPLAY:
+    hermit-mcp replay DIR/<session-id>
+                         write DIR/<session-id>/index.html, a self-contained viewer of the recording, and print its path
 
     -h, --help           print this text
     -V, --version        print the version
@@ -88,6 +93,9 @@ pub struct Config {
     pub tools: Profile,
     /// Download directory; the agent's default when `None`.
     pub download_dir: Option<PathBuf>,
+    /// Directory receiving one recording folder per session; nothing is
+    /// recorded when `None`.
+    pub record_dir: Option<PathBuf>,
 }
 
 /// What the command line asks the program to do.
@@ -99,6 +107,8 @@ pub enum Command {
     Help,
     /// Print the version and exit.
     Version,
+    /// Write `index.html` into this recorded session directory and print its path.
+    Replay(PathBuf),
 }
 
 /// A command line error.
@@ -178,6 +188,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
     let mut cdp = None;
     let mut tools = Profile::Full;
     let mut download_dir = None;
+    let mut record_dir = None;
     let mut allow_vendor_services = false;
     let mut net_log = None;
     let mut adblock = true;
@@ -202,6 +213,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
             "--cdp" => cdp = Some(value_of(&arg, &mut args)?),
             "--tools" => tools = parse_profile(&value_of(&arg, &mut args)?)?,
             "--download-dir" => download_dir = Some(PathBuf::from(value_of(&arg, &mut args)?)),
+            "--record" => record_dir = Some(PathBuf::from(value_of(&arg, &mut args)?)),
+            "replay" => return Ok(Command::Replay(PathBuf::from(value_of(&arg, &mut args)?))),
             "--allow-vendor-services" => allow_vendor_services = true,
             "--net-log" => net_log = Some(PathBuf::from(value_of(&arg, &mut args)?)),
             "--no-adblock" => adblock = false,
@@ -238,6 +251,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ConfigE
         source,
         tools,
         download_dir,
+        record_dir,
     }))
 }
 
@@ -393,6 +407,25 @@ mod tests {
             parse(args("--http=99999")),
             Err(ConfigError::BadValue { .. })
         ));
+    }
+
+    /// Recording is off by default, `--record` turns it on and `replay` takes a directory.
+    #[test]
+    fn record_and_replay() {
+        let record = |line: &str| match parse(args(line)).unwrap() {
+            Command::Serve(config) => config.record_dir,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(record(""), None);
+        assert_eq!(record("--record /r"), Some("/r".into()));
+        assert_eq!(
+            parse(args("replay /r/abc")),
+            Ok(Command::Replay("/r/abc".into()))
+        );
+        assert_eq!(
+            parse(args("replay")),
+            Err(ConfigError::MissingValue("replay".into()))
+        );
     }
 
     /// Help and version short-circuit.

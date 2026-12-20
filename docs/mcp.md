@@ -21,7 +21,7 @@ sampling or server-sent events, switching to `rmcp` is a contained change in
 ## Running
 
 ```
-hermit-mcp [--http [PORT]] [--tools full|run] [--download-dir DIR]
+hermit-mcp [--http [PORT]] [--tools full|run] [--download-dir DIR] [--record DIR]
            [--cdp ENDPOINT | --mode headless|window --profile DIR --helper PATH
             --allow-vendor-services --net-log FILE --no-adblock --adblock-list FILE]
 ```
@@ -32,6 +32,7 @@ hermit-mcp [--http [PORT]] [--tools full|run] [--download-dir DIR]
 | `--http [PORT]` | Streamable-HTTP style endpoint `POST http://127.0.0.1:PORT/mcp`. Default port 8808; port 0 picks a free one. The chosen address is printed to stderr as `hermit-mcp: listening on http://127.0.0.1:PORT/mcp`. |
 | `--tools full\|run` | The tool profile `tools/list` answers with (default `full`). `full` lists every tool; `run` lists only `run` and `read_output`, with a complete reference of the sandbox in the `run` description, a single-tool surface for clients that pay for every listed definition. Every tool stays callable under either profile. See [Tool profiles](#tool-profiles). |
 | `--download-dir DIR` | Where downloads and PDFs are saved (default `~/.cache/hermit/downloads`). Applies to the helper and to `--cdp`. |
+| `--record DIR` | Record every session into `DIR/<session-id>/` (default: off). See [Watch and replay](#watch-and-replay). |
 | `--cdp ENDPOINT` | Attach to an existing browser: `http://127.0.0.1:PORT` or a `ws://` URL. Starts nothing and never stops that browser. |
 | `--mode headless\|window` | Presentation of the helper (default `headless`). Ignored with `--cdp`. |
 | `--profile DIR` | Profile directory of the helper (default `~/.cache/hermit/profiles/default`). Ignored with `--cdp`. |
@@ -87,6 +88,32 @@ the tabs of the user:
   header to end it (its tabs close; an unknown id answers `404`). Requests
   without the header share one default session, as stdio does; sessions that
   are never deleted close their tabs when the server stops.
+
+### Watch and replay
+
+`--record DIR` turns on session recording, off by default. Every session (the
+stdio process, or each HTTP session id; the shared default HTTP session counts
+as one) writes to its own `DIR/<session-id>/`:
+
+* `steps.jsonl`: one JSON line per tool call, with `seq`, `ts` (UTC),
+  `tool`, `args`, `ms`, `ok`, `result` (the first 4096 bytes of the result or
+  error text), `url` and `title` of the acting tab after the call, and
+  `screenshot`.
+* `NNNN.png`: the acting tab after every call that acts on a page, `tab_open`
+  and `handoff` included, and the image of a `screenshot` call; `tab_list`,
+  `tab_close`, `tab_adopt`, `pdf` and `read_output` take none.
+
+Recording is done once, in `ToolSet::call`, for every tool; the library option
+is `ToolOptions::record_dir` (the session directory itself). A recording
+failure is logged on stderr and never fails the call. Secrets are redacted,
+see [privacy.md](privacy.md#session-recordings).
+
+`hermit-mcp replay DIR/<session-id>` writes `index.html` next to the steps and
+prints its path. The page is self-contained (inline CSS and JS, the steps
+embedded as data, screenshots by relative path, no network) and works from
+`file://`: a step list with timings, the arguments, result and screenshot of
+the selected step, and `j`/`k`, the arrow keys, `Home` and `End` to move. To
+watch a session live, run `replay` again and refresh the page.
 
 ### Transports
 
@@ -372,6 +399,9 @@ tests that spawn the real binary:
   `grep`, `read`, `evaluate`, `screenshot`, `pdf`, a download, tabs, `run`,
   `read_output`, the three diff modes, inline caps with their overflow ids,
   and a slow page that is still loading.
+* Recording and replay are tested in `hermit-agent` (`tests/record.rs`): the
+  files of a short session, password redaction, recording off, a failing
+  recording directory and the replay page.
 * `tests/hygiene.rs`: tabs opened through a server are closed when it exits,
   and tabs it did not open survive.
 * `tests/http.rs` (`http_sessions_own_separate_tabs`): two HTTP sessions do not

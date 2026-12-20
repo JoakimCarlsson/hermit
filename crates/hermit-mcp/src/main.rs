@@ -16,6 +16,16 @@ async fn main() -> ExitCode {
             println!("hermit-mcp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Ok(Command::Replay(dir)) => match hermit_agent::write_replay(&dir) {
+            Ok(path) => {
+                println!("{}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("hermit-mcp: cannot replay {}: {error}", dir.display());
+                ExitCode::FAILURE
+            }
+        },
         Ok(Command::Serve(config)) => match hermit_mcp::run(config).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

@@ -188,6 +188,28 @@ the default blocker the helper also fetches its filter lists:
   on multi-homed hosts may need `--allow-vendor-services`.
 * Ad APIs (Topics, Protected Audience) report as unavailable to pages.
 
+## Session recordings
+
+`hermit-mcp --record DIR` is off by default. When on, each session writes the
+tool calls it makes (arguments, the start of each result, the tab's URL and
+title) and a screenshot of the acting tab after each call that acts on a page
+to `DIR/<session-id>/`. Recordings stay on the local disk: nothing is
+uploaded, and the replay page `hermit-mcp replay` writes loads nothing from
+the network. They contain whatever the pages showed, so keep the directory as
+private as the pages themselves.
+
+Redacted before anything is written (stored as `[redacted]`):
+
+* the `text` and `value` of `type` and `fill` into a password field
+  (`type=password`, or `autocomplete` of `one-time-code`, `current-password`
+  or `new-password`), and the same text where it is echoed in the result; when
+  the field cannot be determined it is treated as a secret;
+* the value of any argument named like `password`, `token` or `secret`, at any
+  depth.
+
+Not redacted: page content in screenshots and results, and secrets inside
+`run` or `evaluate` scripts.
+
 ## What cannot be stopped without a fork
 
 * **DNS over HTTPS**: its setting (`dns_over_https.mode`) lives in browser
