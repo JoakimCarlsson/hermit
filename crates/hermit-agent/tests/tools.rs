@@ -28,12 +28,12 @@ fn listing_tokens(defs: &[hermit_agent::ToolDef]) -> usize {
 fn definitions_are_terse() {
     let defs = ToolSet::definitions();
     assert_eq!(defs, ToolSet::definitions_for(Profile::Full));
-    assert_eq!(defs.len(), 23);
+    assert_eq!(defs.len(), 24);
     for d in &defs {
         assert!(d.description.len() < 260, "{} is too wordy", d.name);
         assert_eq!(d.input_schema["type"], "object");
     }
-    assert!(listing_tokens(&defs) < 2100, "{}", listing_tokens(&defs));
+    assert!(listing_tokens(&defs) < 2150, "{}", listing_tokens(&defs));
     for name in [
         "navigate", "click", "hover", "type", "fill", "select", "press", "scroll", "wait_for",
         "tab_open", "run", "check", "drag", "upload",
@@ -77,7 +77,7 @@ fn run_profile_is_self_contained() {
         "evaluate(",
         "pdf(",
         "downloads()",
-        "browser.tabs()",
+        "browser.tabs(",
         "open(",
         "close(",
         "select(id)",

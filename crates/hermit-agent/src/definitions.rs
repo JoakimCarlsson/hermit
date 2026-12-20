@@ -36,7 +36,7 @@ const RUN_REFERENCE: &str = "Run an async JS function body in a sandbox; `return
 Actions (resolve to {message}): page.navigate(url) click(ref | {x,y}) hover(ref) type(ref|null, text) fill(ref, text) select(ref, value) check(ref, on=true) press(key, {modifiers, ref}) scroll({ref, direction, amount}) drag(fromRef, toRef) upload(ref, paths) waitFor({text|selector|ref, gone, timeout}) sleep(ms) (max 10 s; also page.wait, setTimeout).\n\
 fill verifies its result (also contenteditable); type's \\n is a line break, never a submit (skipped in single-line inputs): press('Enter') sends.\n\
 Reads: page.snapshot({interactive=true, maxDepth}) -> lines `- role \"name\" [ref=eN]` (clickable = div/span with a click handler); find({role, name, exact, nth}) -> ref; grep(string|RegExp (no i flag = case-sensitive; no lookaround), {over:'snapshot'|'text', limit}) -> lines; read({format:'text'|'markdown'|'links', selector, max_chars}); url(); text(); evaluate(js); pdf(path?); downloads().\n\
-browser.tabs() open(url) close(id) select(id) page(id); log(...). open reuses a tab at url; close tabs when done. Errors throw. Results over 30 KB are stored: read_output.";
+browser.tabs(all?) adopt(id) open(url) close(id) select(id) page(id); log(...). open reuses a tab at url; close tabs when done. Errors throw. Results over 30 KB are stored: read_output.";
 
 /// Builds a JSON Schema object from properties; `required` lists the
 /// mandatory ones.
@@ -272,7 +272,16 @@ fn full() -> Vec<ToolDef> {
             "Close a tab.",
             schema(&[("id", "string", "")], &["id"]),
         ),
-        def("tab_list", "List tabs.", schema(&[], &[])),
+        def(
+            "tab_list",
+            "List your tabs; all=true adds others' (~).",
+            schema(&[("all", "boolean", "")], &[]),
+        ),
+        def(
+            "tab_adopt",
+            "Take over an existing tab; it becomes active.",
+            schema(&[("id", "string", "")], &["id"]),
+        ),
         def(
             "screenshot",
             "PNG screenshot.",
@@ -284,7 +293,7 @@ fn full() -> Vec<ToolDef> {
             schema(&[("path", "string", "default: download dir"), TAB], &[]),
         ),
         run_def(
-            "Run an async JS script batching many steps: page.{navigate,click,fill,type,press,scroll,waitFor,find,grep,read,snapshot,text,evaluate,\u{2026}}, browser.{tabs,open,close,select}, log(). Returns JSON.",
+            "Run an async JS script batching many steps: page.{navigate,click,fill,type,press,scroll,waitFor,find,grep,read,snapshot,text,evaluate,\u{2026}}, browser.{tabs,adopt,open,close,select}, log(). Returns JSON.",
         ),
         read_output_def(),
     ]

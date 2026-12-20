@@ -3,11 +3,13 @@
 //! The server is transport-neutral: transports hand it one message at a time
 //! and send back what it returns.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use hermit_agent::{Profile, ToolSet};
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 use crate::base64;
 use crate::config::BrowserSource;
@@ -76,10 +78,25 @@ fn tool_error(message: &str) -> Value {
     json!({"content": [{"type": "text", "text": message}], "isError": true})
 }
 
+/// A fresh unguessable session id: 32 hex digits from two randomly keyed
+/// standard hashers.
+fn session_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u8(0);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
+
 /// The MCP server: one browser session and the method handlers.
 pub struct Server {
-    /// The browser session behind `tools/call`.
+    /// The browser session behind `tools/call`, and the default client of it.
     session: Session,
+    /// The clients of HTTP sessions by session id; each connects on its first
+    /// tool call and owns its own tabs.
+    clients: std::sync::Mutex<HashMap<String, Arc<OnceCell<ToolSet>>>>,
     /// The tool profile `tools/list` answers with.
     profile: Profile,
     /// Held while a tool runs, so tool calls execute one at a time in the
@@ -104,14 +121,51 @@ impl Server {
     ) -> Server {
         Server {
             session: Session::with_download_dir(source, download_dir),
+            clients: std::sync::Mutex::new(HashMap::new()),
             profile,
             calls: Mutex::new(()),
         }
     }
 
-    /// Stops the helper this server started, if any.
+    /// Closes the tabs every client opened, then stops the helper this
+    /// server started, if any.
     pub async fn shutdown(&self) {
+        let ids: Vec<String> = self.clients().keys().cloned().collect();
+        for id in ids {
+            self.close_client(&id).await;
+        }
         self.session.shutdown().await;
+    }
+
+    /// The registry of HTTP clients, tolerating a poisoned lock.
+    fn clients(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<OnceCell<ToolSet>>>> {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Registers a new HTTP client and returns its session id. Its browser
+    /// connection is made on its first tool call.
+    pub fn open_client(&self) -> String {
+        let id = session_id();
+        self.clients().insert(id.clone(), Arc::default());
+        id
+    }
+
+    /// Tells whether `id` names an open HTTP client.
+    pub fn has_client(&self, id: &str) -> bool {
+        self.clients().contains_key(id)
+    }
+
+    /// Ends an HTTP client: closes the tabs it opened (tabs it adopted stay)
+    /// and forgets it. Returns whether `id` named a client.
+    pub async fn close_client(&self, id: &str) -> bool {
+        let slot = self.clients().remove(id);
+        let Some(slot) = slot else {
+            return false;
+        };
+        if let Some(tools) = slot.get() {
+            tools.browser().close_created().await;
+        }
+        true
     }
 
     /// Handles one message given as text.
@@ -119,8 +173,17 @@ impl Server {
     /// Returns the response text, or `None` when the message needs no reply
     /// (a notification, or a client response).
     pub async fn handle_text(&self, text: &str) -> Option<String> {
+        self.handle_text_for(text, None).await
+    }
+
+    /// Handles one message given as text on behalf of the HTTP client
+    /// `client`, or of the default client when `None`.
+    pub async fn handle_text_for(&self, text: &str, client: Option<&str>) -> Option<String> {
         match serde_json::from_str::<Value>(text) {
-            Ok(message) => self.handle_value(message).await.map(|v| v.to_string()),
+            Ok(message) => self
+                .handle_value(message, client)
+                .await
+                .map(|v| v.to_string()),
             Err(error) => Some(
                 error_response(
                     Value::Null,
@@ -131,8 +194,9 @@ impl Server {
         }
     }
 
-    /// Handles one parsed message or a batch (array) of messages.
-    pub async fn handle_value(&self, message: Value) -> Option<Value> {
+    /// Handles one parsed message or a batch (array) of messages for
+    /// `client` (the default client when `None`).
+    pub async fn handle_value(&self, message: Value, client: Option<&str>) -> Option<Value> {
         match message {
             Value::Array(items) if items.is_empty() => Some(error_response(
                 Value::Null,
@@ -141,18 +205,18 @@ impl Server {
             Value::Array(items) => {
                 let mut replies = Vec::new();
                 for item in items {
-                    if let Some(reply) = self.handle_single(item).await {
+                    if let Some(reply) = self.handle_single(item, client).await {
                         replies.push(reply);
                     }
                 }
                 (!replies.is_empty()).then_some(Value::Array(replies))
             }
-            single => self.handle_single(single).await,
+            single => self.handle_single(single, client).await,
         }
     }
 
     /// Handles one request, notification or response object.
-    async fn handle_single(&self, message: Value) -> Option<Value> {
+    async fn handle_single(&self, message: Value, client: Option<&str>) -> Option<Value> {
         let Some(object) = message.as_object() else {
             return Some(error_response(
                 Value::Null,
@@ -172,19 +236,24 @@ impl Server {
         };
         let id = id?;
         let params = object.get("params").cloned().unwrap_or(Value::Null);
-        Some(match self.dispatch(method, params).await {
+        Some(match self.dispatch(method, params, client).await {
             Ok(result) => ok_response(id, result),
             Err(error) => error_response(id, &error),
         })
     }
 
     /// Routes a request to its handler.
-    async fn dispatch(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    async fn dispatch(
+        &self,
+        method: &str,
+        params: Value,
+        client: Option<&str>,
+    ) -> Result<Value, RpcError> {
         match method {
             "initialize" => Ok(initialize(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(list_tools(self.profile)),
-            "tools/call" => self.call_tool(params).await,
+            "tools/call" => self.call_tool(params, client).await,
             other => Err(RpcError::new(
                 METHOD_NOT_FOUND,
                 format!("method not found: {other}"),
@@ -192,8 +261,9 @@ impl Server {
         }
     }
 
-    /// Runs `tools/call`: delegates to the tool set and shapes the result.
-    async fn call_tool(&self, params: Value) -> Result<Value, RpcError> {
+    /// Runs `tools/call`: delegates to the tool set of `client` (the default
+    /// client when `None`) and shapes the result.
+    async fn call_tool(&self, params: Value, client: Option<&str>) -> Result<Value, RpcError> {
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -215,7 +285,18 @@ impl Server {
             }
         };
         let _in_order = self.calls.lock().await;
-        let tools = match self.session.tools().await {
+        let slot = match client {
+            Some(id) => match self.clients().get(id).cloned() {
+                Some(slot) => Some(slot),
+                None => return Ok(tool_error(&format!("unknown session {id}"))),
+            },
+            None => None,
+        };
+        let tools = match &slot {
+            Some(cell) => cell.get_or_try_init(|| self.session.client()).await,
+            None => self.session.tools().await,
+        };
+        let tools = match tools {
             Ok(tools) => tools,
             Err(message) => return Ok(tool_error(&message)),
         };
@@ -277,7 +358,7 @@ mod tests {
 
     /// Sends one JSON message and returns the parsed reply.
     async fn send(server: &Server, message: Value) -> Option<Value> {
-        server.handle_value(message).await
+        server.handle_value(message, None).await
     }
 
     /// `initialize` echoes a supported version and advertises tools.

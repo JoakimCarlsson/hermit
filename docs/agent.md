@@ -241,7 +241,7 @@ On `Page` (all return an `Outcome` with message, URL, dialogs, downloads and
 diff): `navigate`, `click`, `click_at`, `hover`, `type_text`, `fill`, `select`,
 `check`, `press`, `scroll`, `drag`, `upload`, `wait_for`; plus `snapshot`,
 `find`, `grep`, `read_content`, `eval`, `text`, `url`, `screenshot`, `pdf`.
-On `Browser`: `tabs`, `open`, `close`, `select`, `page`, `active`,
+On `Browser`: `tabs`, `all_tabs`, `adopt`, `open`, `close`, `select`, `page`, `active`,
 `set_download_dir`, `download_dir`, `downloads`.
 `Page::cdp()` and `Page::session()` expose the raw CDP handle and flat session id for embedders.
 
@@ -343,7 +343,7 @@ page.read({format, selector, max_chars} | format) -> string
 page.url()  page.text()  page.evaluate(js)  -> JSON value
 page.pdf(path?)                          -> path
 page.downloads()                         -> array of paths
-browser.tabs()  browser.open(url)  browser.close(id)  browser.select(id)  browser.page(id)
+browser.tabs(all?)  browser.adopt(id)  browser.open(url)  browser.close(id)  browser.select(id)  browser.page(id)
 log(...)                                 console.log is an alias
 ```
 
@@ -449,29 +449,36 @@ tool accepts an optional `tab` (tab id); every action tool an optional `diff`.
 | `wait_for` | `text?` / `selector?` / `ref?` (exactly one), `gone?`, `timeout_ms?` |
 | `tab_open` | `url?` |
 | `tab_close` | `id` |
-| `tab_list` | none |
+| `tab_list` | `all?` (also the tabs of the user and other sessions, marked `~`) |
+| `tab_adopt` | `id` (take over an existing tab and make it active) |
 | `screenshot` | `full_page?` (the response carries PNG bytes) |
 | `pdf` | `path?` |
 | `run` | `script`, `timeout_ms?` |
 | `read_output` | `id`, `offset?`, `limit?` |
 
-A `Browser` remembers the tabs its own connection created (`tab_open`, the
-sandbox's `browser.open`, the blank tab made when a browser has none).
-`Browser::created_tabs` lists them and `Browser::close_created` closes them,
-leaving every other tab alone; `hermit-mcp` calls it when it exits.
+A `Browser` owns the tabs its own connection created (`tab_open`, the
+sandbox's `browser.open`, the blank tab made when a tool needs a tab and none
+is active) and the tabs it took over with `Browser::adopt`. Nothing else is
+visible to it: `tabs` lists owned tabs only (`all_tabs` lists every tab, with
+`TabInfo::owned`), and `page`, `select` and `close` refuse a tab it does not
+own with `Error::InvalidArgument`, so several connections to one browser,
+such as several MCP sessions, never see or touch each other's tabs or the
+user's. A fresh connection owns no tab. `Browser::created_tabs` lists the
+created ones and `Browser::close_created` closes them, leaving adopted and
+every other tab alone; `hermit-mcp` calls it when a session ends.
 
 ### Profiles
 
-`Profile::Full` lists all 23 tools with the shortest descriptions that say what
+`Profile::Full` lists all 24 tools with the shortest descriptions that say what
 they do; properties carry no description when the name says it (`ref`, `tab`),
 and `diff`, `over`, `format` and `direction` are enums. Estimated size of the
 listing (JSON bytes / 3, `cargo run -p hermit-agent --example bench -- defs`):
 
 | Listing | Before | Now |
 | --- | --- | --- |
-| the 16 original tools | 4 905 B, ~1 635 tokens | 4 201 B, ~1 400 tokens (with `diff` on 11 of them) |
-| all tools (23) | 8 240 B, ~2 746 tokens (old style) | 6 103 B, ~2 034 tokens |
-| `run` + `read_output` | 770 B, ~256 tokens (names only) | 1 474 B, ~491 tokens (complete reference) |
+| the 16 original tools | 4 905 B, ~1 635 tokens | 4 272 B, ~1 424 tokens (with `diff` on 11 of them) |
+| all tools (24) | 8 240 B, ~2 746 tokens (old style) | 6 345 B, ~2 115 tokens |
+| `run` + `read_output` | 770 B, ~256 tokens (names only) | 1 794 B, ~598 tokens (complete reference) |
 
 `Profile::Run` lists only `run` and `read_output`. The `run` description is a
 complete reference of the sandbox (actions, reads, tabs, `log`, errors, the

@@ -244,6 +244,14 @@ impl Env {
         format!("{}/{fixture}", base_url())
     }
 
+    /// A second connection to the same browser, as another session would
+    /// make.
+    pub async fn other_session(&self) -> Browser {
+        Browser::connect(&self.lease.endpoint)
+            .await
+            .expect("connect")
+    }
+
     /// The CDP endpoint in use.
     pub fn endpoint(&self) -> &str {
         &self.lease.endpoint

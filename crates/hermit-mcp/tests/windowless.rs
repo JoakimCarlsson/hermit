@@ -57,13 +57,13 @@ fn opened_tabs_get_no_desktop_window() {
     }
     let outcome = runtime.block_on(async {
         let browser = Browser::connect(&endpoint).await?;
-        let first = browser.tabs().await?.len();
+        let first = browser.all_tabs().await?.len();
         let (page, _) = browser.open(&url).await?;
         let (second, _) = browser.open("about:blank").await?;
-        let tabs = browser.tabs().await?;
+        let tabs = browser.all_tabs().await?;
         let shot = page.screenshot(false).await?;
         browser.close(second.id()).await?;
-        let remaining = browser.tabs().await?.len();
+        let remaining = browser.all_tabs().await?.len();
         Ok::<_, hermit_agent::Error>((first, tabs, shot.len(), remaining, page.id().to_string()))
     });
     let (first, tabs, shot_bytes, remaining, opened) = outcome.expect("tab round trip");

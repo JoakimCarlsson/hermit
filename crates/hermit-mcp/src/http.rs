@@ -2,9 +2,10 @@
 //!
 //! The listener binds `127.0.0.1` only. Requests whose `Host` or `Origin`
 //! header names anything but a loopback host are refused with 403, which
-//! blocks DNS-rebinding attacks from web pages. The server is stateless:
-//! every POST carries one JSON-RPC message (or a batch) and gets one JSON
-//! reply, or `202 Accepted` without a body for notifications.
+//! blocks DNS-rebinding attacks from web pages. Every POST carries one
+//! JSON-RPC message (or a batch) and gets one JSON reply, or
+//! `202 Accepted` without a body for notifications. A session id issued by
+//! `initialize` in the `Mcp-Session-Id` header gives a client tabs of its own.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -15,6 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::rpc::Server;
+
+/// Header carrying the session id.
+const SESSION_HEADER: &str = "mcp-session-id";
 
 /// Path of the MCP endpoint.
 pub const ENDPOINT: &str = "/mcp";
@@ -170,7 +174,19 @@ fn guard(request: &Request) -> Option<Response> {
     (!(host_ok && origin_ok)).then(|| Response::text(403, "forbidden: non-loopback Host or Origin"))
 }
 
+/// Tells whether a request body is a single `initialize` request.
+fn is_initialize(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .is_ok_and(|v| v.get("method").and_then(|m| m.as_str()) == Some("initialize"))
+}
+
 /// Answers a parsed request, with its body already read.
+///
+/// An `initialize` request without an `Mcp-Session-Id` header opens a
+/// session: the reply carries the new id, and requests that send it back
+/// get a browser connection and tabs of their own. `DELETE /mcp` with the
+/// header ends a session and closes its tabs. Requests without the header
+/// share the default client.
 pub async fn route(server: &Server, request: &Request, body: &[u8]) -> Response {
     if let Some(refusal) = guard(request) {
         return refusal;
@@ -178,15 +194,36 @@ pub async fn route(server: &Server, request: &Request, body: &[u8]) -> Response 
     if request.path != ENDPOINT {
         return Response::text(404, "not found: the endpoint is /mcp");
     }
+    let session = request.header(SESSION_HEADER);
+    if let Some(id) = session
+        && !server.has_client(id)
+    {
+        return Response::text(404, "unknown session");
+    }
+    if request.method == "DELETE" {
+        return match session {
+            Some(id) => {
+                server.close_client(id).await;
+                Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }
+            }
+            None => Response::text(400, "DELETE needs an Mcp-Session-Id header"),
+        };
+    }
     if request.method != "POST" {
         let mut response = Response::text(405, "method not allowed: POST JSON-RPC to /mcp");
-        response.headers.push(("Allow", "POST".into()));
+        response.headers.push(("Allow", "POST, DELETE".into()));
         return response;
     }
     let Ok(text) = std::str::from_utf8(body) else {
         return Response::text(400, "body is not UTF-8");
     };
-    match server.handle_text(text).await {
+    let opened = (session.is_none() && is_initialize(text)).then(|| server.open_client());
+    let client = session.or(opened.as_deref());
+    let mut response = match server.handle_text_for(text, client).await {
         Some(reply) => Response {
             status: 200,
             headers: vec![("Content-Type", "application/json".into())],
@@ -197,7 +234,11 @@ pub async fn route(server: &Server, request: &Request, body: &[u8]) -> Response 
             headers: Vec::new(),
             body: Vec::new(),
         },
+    };
+    if let Some(id) = opened {
+        response.headers.push(("Mcp-Session-Id", id));
     }
+    response
 }
 
 /// Position of the end of the request head (the blank line) in `buffer`.
@@ -386,7 +427,7 @@ mod tests {
             response
                 .headers
                 .iter()
-                .any(|(k, v)| *k == "Allow" && v == "POST")
+                .any(|(k, v)| *k == "Allow" && v == "POST, DELETE")
         );
         let post = request("POST", "/mcp", &headers);
         let note = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;

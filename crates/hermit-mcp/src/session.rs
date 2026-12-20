@@ -9,14 +9,19 @@ use tokio::sync::OnceCell;
 
 use crate::config::{BrowserSource, LaunchOptions};
 
-/// A lazily connected browser and its tools.
+/// A lazily started browser and the default client of it.
 ///
 /// Nothing is started or connected until the first tool call, so
-/// `initialize` and `tools/list` answer instantly and need no browser.
+/// `initialize` and `tools/list` answer instantly and need no browser. Every
+/// client gets its own connection, and with it its own tabs: [`Session::tools`]
+/// is the client of stdio and of HTTP requests without a session id,
+/// [`Session::client`] makes another one.
 pub struct Session {
     /// Where the browser comes from.
     source: BrowserSource,
-    /// The tools, once connected.
+    /// The CDP endpoint, once the browser is running or attached.
+    endpoint: OnceCell<String>,
+    /// The default client, once connected.
     tools: OnceCell<ToolSet>,
     /// The helper this session started, if any.
     helper: Mutex<Option<Helper>>,
@@ -36,13 +41,15 @@ impl Session {
     pub fn with_download_dir(source: BrowserSource, download_dir: Option<PathBuf>) -> Session {
         Session {
             source,
+            endpoint: OnceCell::new(),
             tools: OnceCell::new(),
             helper: Mutex::new(None),
             download_dir,
         }
     }
 
-    /// Returns the tools, starting the helper and connecting on first use.
+    /// Returns the default client's tools, starting the helper and
+    /// connecting on first use.
     ///
     /// A failed attempt is not remembered; the next call tries again.
     ///
@@ -51,37 +58,43 @@ impl Session {
     /// Returns a message when the helper cannot start or the CDP endpoint
     /// cannot be reached.
     pub async fn tools(&self) -> Result<&ToolSet, String> {
-        self.tools.get_or_try_init(|| self.connect()).await
+        self.tools.get_or_try_init(|| self.client()).await
     }
 
-    /// Starts the helper when needed and connects to the CDP endpoint.
-    async fn connect(&self) -> Result<ToolSet, String> {
-        let endpoint = match &self.source {
-            BrowserSource::Attach(endpoint) => endpoint.clone(),
-            BrowserSource::Launch(options) => {
-                let helper = spawn_helper(options.clone()).await?;
-                let endpoint = helper.cdp_endpoint().to_string();
-                *self.helper.lock().unwrap_or_else(|e| e.into_inner()) = Some(helper);
-                endpoint
-            }
-        };
+    /// Connects a new client to the browser, starting the helper when
+    /// needed. The client owns the tabs it opens and sees no others unless
+    /// it adopts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the helper cannot start or the CDP endpoint
+    /// cannot be reached.
+    pub async fn client(&self) -> Result<ToolSet, String> {
+        let endpoint = self.endpoint.get_or_try_init(|| self.start()).await?;
         let options = ToolOptions {
             download_dir: self.download_dir.clone(),
             ..ToolOptions::default()
         };
-        match ToolSet::connect_with(&endpoint, options).await {
-            Ok(tools) => Ok(tools),
-            Err(error) => {
-                self.shutdown().await;
-                Err(format!(
-                    "cannot connect to the browser at {endpoint}: {error}"
-                ))
+        ToolSet::connect_with(endpoint, options)
+            .await
+            .map_err(|error| format!("cannot connect to the browser at {endpoint}: {error}"))
+    }
+
+    /// Starts the helper when needed and returns the CDP endpoint.
+    async fn start(&self) -> Result<String, String> {
+        match &self.source {
+            BrowserSource::Attach(endpoint) => Ok(endpoint.clone()),
+            BrowserSource::Launch(options) => {
+                let helper = spawn_helper(options.clone()).await?;
+                let endpoint = helper.cdp_endpoint().to_string();
+                *self.helper.lock().unwrap_or_else(|e| e.into_inner()) = Some(helper);
+                Ok(endpoint)
             }
         }
     }
 
-    /// Closes the tabs this session opened, then stops the helper it started,
-    /// if any, and waits for it.
+    /// Closes the tabs the default client opened, then stops the helper this
+    /// session started, if any, and waits for it.
     ///
     /// Tabs that were already open in an attached browser stay open, and
     /// attached browsers are left running.

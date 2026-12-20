@@ -99,7 +99,8 @@ const PRELUDE: &str = r#"
   };
   globalThis.page = handle(null);
   globalThis.browser = {
-    tabs: () => invoke('tabs', {}),
+    tabs: (all) => invoke('tabs', { all: all === true }),
+    adopt: (id) => invoke('adopt', { id }),
     open: (url) => invoke('open', { url }),
     close: (id) => invoke('close', { id }),
     select: (id) => invoke('select', { id }),
@@ -273,7 +274,18 @@ fn summary(o: &Outcome) -> Value {
 async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> {
     let tab = opt_str(args, "tab");
     match name {
-        "tabs" => Ok(serde_json::to_value(browser.tabs().await?)?),
+        "tabs" => {
+            let tabs = if args["all"].as_bool().unwrap_or(false) {
+                browser.all_tabs().await?
+            } else {
+                browser.tabs().await?
+            };
+            Ok(serde_json::to_value(tabs)?)
+        }
+        "adopt" => {
+            let page = browser.adopt(arg_str(args, "id")?).await?;
+            Ok(json!({"id": page.id()}))
+        }
         "open" => {
             let url = opt_str(args, "url").unwrap_or("");
             if let Some(tab) = open_tab_at(browser, url).await? {

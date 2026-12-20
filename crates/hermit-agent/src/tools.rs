@@ -376,6 +376,21 @@ struct TabCloseArgs {
     id: String,
 }
 
+/// Arguments of `tab_list`.
+#[derive(Deserialize)]
+struct TabListArgs {
+    /// Also list the tabs this session does not own.
+    #[serde(default)]
+    all: bool,
+}
+
+/// Arguments of `tab_adopt`.
+#[derive(Deserialize)]
+struct TabAdoptArgs {
+    /// Tab id, exact or a unique prefix.
+    id: String,
+}
+
 /// Arguments of `screenshot`.
 #[derive(Deserialize)]
 struct ScreenshotArgs {
@@ -596,7 +611,12 @@ impl ToolSet {
                 format!("ok: closed {}", a.id)
             }
             "tab_list" => {
-                let tabs = self.browser.tabs().await?;
+                let a: TabListArgs = parse(args)?;
+                let tabs = if a.all {
+                    self.browser.all_tabs().await?
+                } else {
+                    self.browser.tabs().await?
+                };
                 if tabs.is_empty() {
                     "(no tabs)".to_string()
                 } else {
@@ -604,7 +624,13 @@ impl ToolSet {
                         .map(|t| {
                             format!(
                                 "{} {} {:?} {}",
-                                if t.active { "*" } else { "-" },
+                                if !t.owned {
+                                    "~"
+                                } else if t.active {
+                                    "*"
+                                } else {
+                                    "-"
+                                },
                                 t.id,
                                 t.title,
                                 t.url
@@ -613,6 +639,11 @@ impl ToolSet {
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
+            }
+            "tab_adopt" => {
+                let a: TabAdoptArgs = parse(args)?;
+                let page = self.browser.adopt(&a.id).await?;
+                format!("ok: adopted {}, now active", page.id())
             }
             "grep" => {
                 let a: GrepArgs = parse(args)?;

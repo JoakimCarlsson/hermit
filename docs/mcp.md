@@ -58,11 +58,35 @@ server stops) the server first **closes the tabs it opened**: those made by
 `tab_open`, by `browser.open` in a `run` script, and the blank tab made when a
 browser had none. Then it shuts the helper down (and kills it if it does not
 exit in time). Tabs the server did not open are never closed: with `--cdp` the
-tabs that were already open in your browser, and tabs a page opened by itself,
-stay as they were, and the browser keeps running.
+tabs that were already open in your browser, tabs a page opened by itself and
+tabs adopted with `tab_adopt` stay as they were, and the browser keeps
+running.
 
-All HTTP clients share one browser session and its tabs; per-client isolation
-is not provided.
+### Sessions and tabs
+
+Every session owns its tabs. Several agents can work in one browser at once, as
+HTTP sessions of one server or as several `hermit-mcp --cdp` processes
+attached to the same browser, without seeing or touching each other's tabs or
+the tabs of the user:
+
+* A session owns the tabs it opens (`tab_open`, `browser.open`, the blank tab
+  made when a tool needs one). It starts with none: the tabs that already exist
+  in an attached browser belong to nobody.
+* `tab_list` shows the session's own tabs. `tab_list` with `all: true` also
+  shows every other tab, marked `~`.
+* A tool given a `tab` the session does not own, and `tab_close` of one,
+  fail with an error naming `tab_adopt`. Tabs a page opens itself (popups) are
+  not owned either.
+* `tab_adopt` (`browser.adopt(id)` in `run`) takes over an existing tab, for
+  instance the logged-in tab of your own browser, and makes it active. An
+  adopted tab is never closed by hermit.
+* When a session ends, the tabs it opened are closed. For stdio that is the end
+  of the process. Over HTTP, `initialize` without an `Mcp-Session-Id` header
+  returns a new id in that header; send it with every later request to work in
+  that session's own browser connection and tabs, and `DELETE /mcp` with the
+  header to end it (its tabs close; an unknown id answers `404`). Requests
+  without the header share one default session, as stdio does; sessions that
+  are never deleted close their tabs when the server stops.
 
 ### Transports
 
@@ -78,8 +102,10 @@ been written.
 whichever connection they arrive on. Otherwise stateless: every `POST /mcp`
 carries one JSON-RPC message (or a
 batch) and receives one `application/json` reply, or `202 Accepted` with no
-body for notifications. There are no sessions and no server-sent events, so
-`GET /mcp` answers `405`. Only `Content-Length` bodies are accepted (up to 16
+body for notifications. An `initialize` without an `Mcp-Session-Id` header
+opens a session, and its reply carries the id in that header; see
+[Sessions and tabs](#sessions-and-tabs). There are no server-sent events, so
+`GET /mcp` answers `405` (`Allow: POST, DELETE`). Only `Content-Length` bodies are accepted (up to 16
 MiB). The listener binds `127.0.0.1` only, and, to block DNS-rebinding
 attacks from web pages, a request is refused with `403` unless its `Host`
 header names `localhost`, `127.0.0.1` or `[::1]` and any `Origin` header is an
@@ -126,7 +152,8 @@ takes `diff` (`full`, `summary` or `none`).
 | `wait_for` | `text?` / `selector?` / `ref?`, `gone?`, `timeout_ms?` |
 | `tab_open` | `url?` |
 | `tab_close` | `id` |
-| `tab_list` | none |
+| `tab_list` | `all?` |
+| `tab_adopt` | `id` |
 | `screenshot` | `full_page?` |
 | `pdf` | `path?` |
 | `run` | `script`, `timeout_ms?` (a whole task in one call) |
@@ -134,7 +161,7 @@ takes `diff` (`full`, `summary` or `none`).
 
 ### Tool profiles
 
-`--tools full` (the default) lists all 23 tools; `--tools run` lists
+`--tools full` (the default) lists all 24 tools; `--tools run` lists
 `run` and `read_output` only. The sizes of the two `tools/list` results are in
 the [benchmark](#benchmark). A model that works through `run` scripts needs
 nothing else: every tool is also a method of `page` in the sandbox, and the
@@ -346,6 +373,9 @@ tests that spawn the real binary:
   and a slow page that is still loading.
 * `tests/hygiene.rs`: tabs opened through a server are closed when it exits,
   and tabs it did not open survive.
+* `tests/http.rs` (`http_sessions_own_separate_tabs`): two HTTP sessions do not
+  see or touch each other's tabs or the browser's own, adopting works, and
+  `DELETE /mcp` closes only the tabs the session opened.
 * `tests/http.rs`: `initialize` and `tools/list` over `POST /mcp`, the
   loopback guards and routing.
 

@@ -1,6 +1,6 @@
 //! The browser: tab bookkeeping on top of one CDP connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +25,8 @@ pub struct TabInfo {
     pub url: String,
     /// Whether this is the tab tools act on by default.
     pub active: bool,
+    /// Whether this connection owns the tab (opened or adopted it).
+    pub owned: bool,
 }
 
 /// Command line switch that marks a hermit helper in headless or offscreen
@@ -43,6 +45,9 @@ struct BrowserState {
     active: Option<String>,
     /// Ids of the tabs this connection created, oldest first.
     created: Vec<String>,
+    /// Ids of pre-existing tabs this connection took over with
+    /// [`Browser::adopt`]; owned, but not closed at the end.
+    adopted: HashSet<String>,
     /// Whether the browser opens windowless tabs for `window.open`, once known.
     windowless_tabs: Option<bool>,
 }
@@ -76,8 +81,9 @@ impl Browser {
     /// Connects to a CDP endpoint: `http://127.0.0.1:PORT` (resolved through
     /// `/json/version`), `host:port`, or a `ws://` URL.
     ///
-    /// The first existing tab becomes active; a blank tab is created when
-    /// the browser has none. Downloads are not redirected until
+    /// The connection owns no tab yet: tabs that exist are left to their
+    /// users until [`Browser::adopt`], and the first tool that needs a tab
+    /// opens a blank one. Downloads are not redirected until
     /// [`Browser::set_download_dir`] is called.
     ///
     /// # Errors
@@ -86,19 +92,11 @@ impl Browser {
         let cdp = Cdp::connect(endpoint).await?;
         let downloads = Arc::new(Downloads::new(downloads::default_dir()));
         follow_downloads(&cdp, downloads.clone());
-        let browser = Browser {
+        Ok(Browser {
             cdp,
             state: Arc::new(Mutex::new(BrowserState::default())),
             downloads,
-        };
-        let targets = browser.page_targets().await?;
-        let first = match targets.first() {
-            Some(t) => t["targetId"].as_str().unwrap_or_default().to_string(),
-            None => browser.create_target().await?,
-        };
-        browser.page(Some(&first)).await?;
-        lock(&browser.state).active = Some(first);
-        Ok(browser)
+        })
     }
 
     /// Makes the browser save downloads under `dir` (created when missing)
@@ -280,6 +278,36 @@ impl Browser {
             .flatten()
     }
 
+    /// Whether this connection owns tab `id` (created or adopted it).
+    fn owns(&self, id: &str) -> bool {
+        let state = lock(&self.state);
+        state.created.iter().any(|c| c == id) || state.adopted.contains(id)
+    }
+
+    /// Refuses tab `id` unless this connection owns it.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] naming how to take the tab over.
+    fn require_owned(&self, id: &str) -> Result<()> {
+        if self.owns(id) {
+            return Ok(());
+        }
+        Err(Error::InvalidArgument(format!(
+            "tab {id} belongs to the user or another session; tab_list with all=true shows it and tab_adopt takes it over"
+        )))
+    }
+
+    /// Takes over the existing tab `id` (exact or unique prefix) and makes
+    /// it active. An adopted tab is not closed when the connection ends.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] for an unknown tab.
+    pub async fn adopt(&self, id: &str) -> Result<Page> {
+        let target = self.resolve_id(id).await?;
+        lock(&self.state).adopted.insert(target.clone());
+        self.select(&target).await
+    }
+
     /// Ids of the tabs this connection created that were not closed since.
     pub fn created_tabs(&self) -> Vec<String> {
         lock(&self.state).created.clone()
@@ -289,7 +317,11 @@ impl Browser {
     /// closed. Tabs that were open before the connection, or that a page
     /// opened by itself, are left alone. Tabs already gone are skipped.
     pub async fn close_created(&self) -> usize {
-        let ids = std::mem::take(&mut lock(&self.state).created);
+        let ids = {
+            let mut state = lock(&self.state);
+            state.adopted.clear();
+            std::mem::take(&mut state.created)
+        };
         let Ok(targets) = self.page_targets().await else {
             return 0;
         };
@@ -329,10 +361,12 @@ impl Browser {
     }
 
     /// Returns the page of tab `id`, or of the active tab when `None`,
-    /// attaching to it on first use.
+    /// attaching to it on first use. Without an active tab a blank one is
+    /// opened.
     ///
     /// # Errors
-    /// Returns [`Error::NotFound`] for an unknown tab.
+    /// Returns [`Error::NotFound`] for an unknown tab and
+    /// [`Error::InvalidArgument`] for a tab this connection does not own.
     pub async fn page(&self, id: Option<&str>) -> Result<Page> {
         let wanted = match id {
             Some(id) => {
@@ -343,11 +377,19 @@ impl Browser {
                     self.resolve_id(id).await?
                 }
             }
-            None => match lock(&self.state).active.clone() {
-                Some(a) => a,
-                None => return Err(Error::NotFound("no active tab".into())),
-            },
+            None => {
+                let active = lock(&self.state).active.clone();
+                match active {
+                    Some(a) => a,
+                    None => {
+                        let id = self.create_target().await?;
+                        lock(&self.state).active = Some(id.clone());
+                        id
+                    }
+                }
+            }
         };
+        self.require_owned(&wanted)?;
         if let Some(p) = lock(&self.state).pages.get(&wanted) {
             return Ok(p.clone());
         }
@@ -356,31 +398,45 @@ impl Browser {
         Ok(page)
     }
 
-    /// The active tab.
+    /// The active tab; when it is gone, the first tab this connection owns,
+    /// or a new blank one.
     ///
     /// # Errors
-    /// Returns [`Error::NotFound`] when no tab is open.
+    /// Fails when no tab can be created.
     pub async fn active(&self) -> Result<Page> {
         match self.page(None).await {
             Ok(p) => Ok(p),
             Err(_) => {
-                let targets = self.page_targets().await?;
-                let id = match targets.first() {
-                    Some(t) => t["targetId"].as_str().unwrap_or_default().to_string(),
-                    None => self.create_target().await?,
-                };
-                let page = self.page(Some(&id)).await?;
-                lock(&self.state).active = Some(id);
-                Ok(page)
+                lock(&self.state).active = None;
+                self.tabs().await?;
+                self.page(None).await
             }
         }
     }
 
-    /// Lists the open tabs.
+    /// Lists the tabs this connection owns.
     ///
     /// # Errors
     /// Propagates CDP errors.
     pub async fn tabs(&self) -> Result<Vec<TabInfo>> {
+        self.list(false).await
+    }
+
+    /// Lists every open tab, owned or not; [`TabInfo::owned`] tells them
+    /// apart.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub async fn all_tabs(&self) -> Result<Vec<TabInfo>> {
+        self.list(true).await
+    }
+
+    /// Lists the open tabs, only the owned ones unless `all`; the active tab
+    /// falls back to the first owned live tab when it is gone.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    async fn list(&self, all: bool) -> Result<Vec<TabInfo>> {
         let targets = self.page_targets().await?;
         let mut state = lock(&self.state);
         let live: Vec<String> = targets
@@ -388,12 +444,11 @@ impl Browser {
             .filter_map(|t| t["targetId"].as_str().map(str::to_string))
             .collect();
         state.pages.retain(|id, _| live.contains(id));
-        if state
-            .active
-            .as_ref()
-            .is_none_or(|a| !state.pages.contains_key(a) && !live.contains(a))
-        {
-            state.active = live.first().cloned();
+        let owned = |state: &BrowserState, id: &str| {
+            state.created.iter().any(|c| c == id) || state.adopted.contains(id)
+        };
+        if state.active.as_ref().is_none_or(|a| !live.contains(a)) {
+            state.active = live.iter().find(|id| owned(&state, id)).cloned();
         }
         let active = state.active.clone();
         Ok(targets
@@ -402,11 +457,13 @@ impl Browser {
                 let id = t["targetId"].as_str().unwrap_or_default().to_string();
                 TabInfo {
                     active: active.as_deref() == Some(id.as_str()),
+                    owned: owned(&state, &id),
                     title: t["title"].as_str().unwrap_or_default().to_string(),
                     url: t["url"].as_str().unwrap_or_default().to_string(),
                     id,
                 }
             })
+            .filter(|tab| all || tab.owned)
             .collect())
     }
 
@@ -473,13 +530,15 @@ impl Browser {
         Ok(page)
     }
 
-    /// Closes tab `id`; when it was active the first remaining tab becomes
-    /// active.
+    /// Closes tab `id`; when it was active the first remaining owned tab
+    /// becomes active.
     ///
     /// # Errors
-    /// Returns [`Error::NotFound`] for an unknown tab.
+    /// Returns [`Error::NotFound`] for an unknown tab and
+    /// [`Error::InvalidArgument`] for a tab this connection does not own.
     pub async fn close(&self, id: &str) -> Result<()> {
         let target = self.resolve_id(id).await?;
+        self.require_owned(&target)?;
         self.cdp
             .send(None, "Target.closeTarget", json!({"targetId": target}))
             .await?;
@@ -487,18 +546,12 @@ impl Browser {
             let mut state = lock(&self.state);
             state.pages.remove(&target);
             state.created.retain(|id| *id != target);
+            state.adopted.remove(&target);
             if state.active.as_deref() == Some(target.as_str()) {
                 state.active = None;
             }
         }
-        let remaining = self.page_targets().await?;
-        let mut state = lock(&self.state);
-        if state.active.is_none() {
-            state.active = remaining
-                .iter()
-                .find(|t| t["targetId"].as_str() != Some(target.as_str()))
-                .and_then(|t| t["targetId"].as_str().map(str::to_string));
-        }
+        self.tabs().await?;
         Ok(())
     }
 }
