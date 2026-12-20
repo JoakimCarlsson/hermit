@@ -22,6 +22,7 @@ use crate::definitions::{self, Profile};
 use crate::diff::DiffMode;
 use crate::downloads;
 use crate::error::{Error, Result};
+use crate::handoff::HandoffOptions;
 use crate::output::{INLINE_LIMIT, OutputStore, READ_INLINE, SNAPSHOT_INLINE};
 use crate::page::LOADING_NOTE;
 use crate::page::Page;
@@ -95,10 +96,10 @@ pub fn with_footer(body: &str) -> (String, usize) {
 }
 
 /// Tools whose result text derives from the page and is fenced.
-const PAGE_TOOLS: [&str; 19] = [
+const PAGE_TOOLS: [&str; 20] = [
     "snapshot", "navigate", "click", "hover", "type", "fill", "select", "press", "scroll",
     "wait_for", "tab_open", "tab_list", "grep", "read", "evaluate", "check", "drag", "upload",
-    "run",
+    "run", "handoff",
 ];
 
 /// Returns `scheme://host[:port]` of a URL, or `scheme:` for URLs without an
@@ -119,7 +120,7 @@ fn origin_of(url: &str) -> String {
 }
 
 /// A fresh 16 hex digit nonce from the randomly keyed standard hasher.
-fn nonce() -> String {
+pub(crate) fn nonce() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u8(0);
@@ -236,6 +237,28 @@ struct ScrollArgs {
     direction: Option<String>,
     /// Pixels.
     amount: Option<f64>,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
+}
+
+/// Arguments of `handoff`.
+#[derive(Deserialize)]
+struct HandoffArgs {
+    /// Why a person is needed.
+    reason: String,
+    /// Text that ends the hand-off when it appears.
+    text: Option<String>,
+    /// CSS selector that ends the hand-off when it appears.
+    selector: Option<String>,
+    /// Ref that ends the hand-off when its node exists.
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    /// The condition ends the hand-off when it stops holding.
+    #[serde(default)]
+    gone: bool,
+    /// Timeout in milliseconds.
+    timeout_ms: Option<u64>,
     /// Tab and diff mode.
     #[serde(flatten)]
     common: Common,
@@ -597,6 +620,28 @@ impl ToolSet {
                 .await?
                 .render_capped(&self.store)
             }
+            "handoff" => {
+                let a: HandoffArgs = parse(args)?;
+                let page = self.page_for(&a.common).await?;
+                let has_condition =
+                    a.text.is_some() || a.selector.is_some() || a.reference.is_some();
+                let until = has_condition.then_some(WaitOptions {
+                    text: a.text,
+                    selector: a.selector,
+                    reference: a.reference,
+                    gone: a.gone,
+                    timeout_ms: None,
+                });
+                page.handoff(&HandoffOptions {
+                    reason: a.reason,
+                    timeout_ms: a.timeout_ms,
+                    until,
+                    headless: self.browser.is_headless().await,
+                })
+                .await?
+                .render_capped(&self.store)
+            }
+
             "tab_open" => {
                 let a: TabOpenArgs = parse(args)?;
                 let (page, outcome) = self

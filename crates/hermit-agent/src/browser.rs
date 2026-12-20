@@ -184,6 +184,18 @@ impl Browser {
             .ok_or_else(|| Error::Page("createTarget returned no target".into()))
     }
 
+    /// Tells whether no person can see the browser's pages: a hermit helper
+    /// with windowless tabs, or a browser started with `--headless`. A browser
+    /// that does not answer counts as visible.
+    pub async fn is_headless(&self) -> bool {
+        match self.cdp.send(None, "SystemInfo.getInfo", json!({})).await {
+            Ok(info) => info["commandLine"].as_str().is_some_and(|line| {
+                line.contains(WINDOWLESS_TABS_SWITCH) || line.contains("--headless")
+            }),
+            Err(_) => false,
+        }
+    }
+
     /// Tells whether the browser is a hermit helper whose tabs are windowless,
     /// by looking for [`WINDOWLESS_TABS_SWITCH`] in its command line; the
     /// answer is asked once per connection.

@@ -150,6 +150,7 @@ takes `diff` (`full`, `summary` or `none`).
 | `drag` | `from`, `to` |
 | `upload` | `ref`, `paths[]` |
 | `wait_for` | `text?` / `selector?` / `ref?`, `gone?`, `timeout_ms?` |
+| `handoff` | `reason`, `text?` / `selector?` / `ref?`, `gone?`, `timeout_ms?` (ask a person; see [agent.md](agent.md#human-hand-off)) |
 | `tab_open` | `url?` |
 | `tab_close` | `id` |
 | `tab_list` | `all?` |
@@ -161,7 +162,7 @@ takes `diff` (`full`, `summary` or `none`).
 
 ### Tool profiles
 
-`--tools full` (the default) lists all 24 tools; `--tools run` lists
+`--tools full` (the default) lists all 25 tools; `--tools run` lists
 `run` and `read_output` only. The sizes of the two `tools/list` results are in
 the [benchmark](#benchmark). A model that works through `run` scripts needs
 nothing else: every tool is also a method of `page` in the sandbox, and the

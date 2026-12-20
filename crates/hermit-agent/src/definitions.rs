@@ -263,6 +263,23 @@ fn full() -> Vec<ToolDef> {
             ),
         ),
         def(
+            "handoff",
+            "Hand the tab to a person (login, captcha, 2FA, payment): banner with Done; blocks until Done, the optional wait_for condition or timeout.",
+            schema(
+                &[
+                    ("reason", "string", "shown to the person"),
+                    ("text", "string", ""),
+                    ("selector", "string", ""),
+                    REF,
+                    ("gone", "boolean", ""),
+                    ("timeout_ms", "integer", "default 300000, max 600000"),
+                    TAB,
+                    DIFF,
+                ],
+                &["reason"],
+            ),
+        ),
+        def(
             "tab_open",
             "Open a tab; it becomes active.",
             schema(&[("url", "string", ""), DIFF], &[]),

@@ -166,7 +166,7 @@ Without an earlier snapshot the response carries the full snapshot.
 ### Diff modes
 
 Every action tool (`navigate`, `click`, `hover`, `type`, `fill`, `select`,
-`press`, `scroll`, `wait_for`, `check`, `drag`, `upload`, `tab_open`, `run`)
+`press`, `scroll`, `wait_for`, `check`, `drag`, `upload`, `tab_open`, `handoff`, `run`)
 takes `diff`:
 
 | `diff` | Response |
@@ -282,6 +282,34 @@ On `Browser`: `tabs`, `all_tabs`, `adopt`, `open`, `close`, `select`, `page`, `a
 * `wait_for` polls every 20 ms for visible text, a CSS selector or a ref
   (`gone: true` waits for absence); default timeout 5 s, maximum 60 s.
 * Screenshots (`Page.captureScreenshot`, PNG) are taken only when asked.
+
+### Human hand-off
+
+`handoff(reason, ...)` is for what only a person can do: a login, captcha,
+2FA or payment confirmation. It brings the tab to the front
+(`Page.bringToFront`, `Target.activateTarget`), shows a banner with the reason
+and a Done button, and blocks until the first of: the person clicks Done, the
+optional completion condition (`text`, `selector` or `ref`, with `gone`, as for
+`wait_for`, polled every 250 ms) holds, or `timeout_ms` passes (default 5 min,
+maximum 10 min). The result says which one ended it (`person clicked Done`,
+`condition met`, `timed out`; a timeout is a normal result, not an error) and
+carries a fresh snapshot like any action, fenced as untrusted page content.
+
+The banner is an element in a closed shadow root under an `aria-hidden`
+host: it is not in snapshots, has no refs and the page cannot reach it. A
+script registered with `Page.addScriptToEvaluateOnNewDocument` puts it back
+after navigations; the Done click reaches the agent through a CDP binding
+(`Runtime.addBinding`, which needs `Runtime.enable` while the hand-off lasts)
+that accepts only a one-time nonce and only trusted clicks, so neither page
+scripts nor the agent's own synthetic events can press it. The binding, the
+script and the banner are removed when the hand-off ends, whatever ended it.
+
+A headless browser (a helper in headless or offscreen mode, or a browser
+started with `--headless`) has no person to ask: `handoff` fails at once with
+an error unless a condition is given, in which case it only waits on the
+condition. The MCP transports have no server-initiated notifications, so no
+notification is sent; the banner is the alert.
+
 
 ### Reading the page
 
@@ -447,6 +475,7 @@ tool accepts an optional `tab` (tab id); every action tool an optional `diff`.
 | `drag` | `from`, `to` |
 | `upload` | `ref`, `paths[]` |
 | `wait_for` | `text?` / `selector?` / `ref?` (exactly one), `gone?`, `timeout_ms?` |
+| `handoff` | `reason`, `text?` / `selector?` / `ref?` + `gone?` (completion condition), `timeout_ms?` (default 300000, max 600000) |
 | `tab_open` | `url?` |
 | `tab_close` | `id` |
 | `tab_list` | `all?` (also the tabs of the user and other sessions, marked `~`) |
@@ -469,7 +498,7 @@ every other tab alone; `hermit-mcp` calls it when a session ends.
 
 ### Profiles
 
-`Profile::Full` lists all 24 tools with the shortest descriptions that say what
+`Profile::Full` lists all 25 tools with the shortest descriptions that say what
 they do; properties carry no description when the name says it (`ref`, `tab`),
 and `diff`, `over`, `format` and `direction` are enums. Estimated size of the
 listing (JSON bytes / 3, `cargo run -p hermit-agent --example bench -- defs`):
@@ -477,7 +506,7 @@ listing (JSON bytes / 3, `cargo run -p hermit-agent --example bench -- defs`):
 | Listing | Before | Now |
 | --- | --- | --- |
 | the 16 original tools | 4 905 B, ~1 635 tokens | 4 272 B, ~1 424 tokens (with `diff` on 11 of them) |
-| all tools (24) | 8 240 B, ~2 746 tokens (old style) | 6 345 B, ~2 115 tokens |
+| all tools (25) | 8 240 B, ~2 746 tokens (old style) | 6 911 B, ~2 303 tokens |
 | `run` + `read_output` | 770 B, ~256 tokens (names only) | 1 794 B, ~598 tokens (complete reference) |
 
 `Profile::Run` lists only `run` and `read_output`. The `run` description is a

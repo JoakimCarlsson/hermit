@@ -77,6 +77,26 @@ pub struct WaitOptions {
     pub timeout_ms: Option<u64>,
 }
 
+impl WaitOptions {
+    /// Checks that exactly one of text, selector or reference is given.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] otherwise.
+    pub fn validate(&self) -> Result<()> {
+        let given = [
+            self.text.is_some(),
+            self.selector.is_some(),
+            self.reference.is_some(),
+        ];
+        if given.iter().filter(|g| **g).count() != 1 {
+            return Err(Error::InvalidArgument(
+                "a wait condition needs exactly one of text, selector, ref".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Interval between `wait_for` condition checks, in milliseconds.
 const WAIT_POLL_MS: u64 = 20;
 
@@ -512,7 +532,7 @@ impl Page {
     }
 
     /// Checks whether the wait condition currently holds.
-    async fn wait_holds(&self, opts: &WaitOptions) -> bool {
+    pub(crate) async fn wait_holds(&self, opts: &WaitOptions) -> bool {
         if let Some(t) = &opts.text {
             let js = format!(
                 "(document.body ? document.body.innerText : '').includes({})",
@@ -548,16 +568,7 @@ impl Page {
     /// time and [`Error::InvalidArgument`] unless exactly one of text,
     /// selector or reference is given.
     pub async fn wait_for(&self, opts: &WaitOptions) -> Result<Outcome> {
-        let given = [
-            opts.text.is_some(),
-            opts.selector.is_some(),
-            opts.reference.is_some(),
-        ];
-        if given.iter().filter(|g| **g).count() != 1 {
-            return Err(Error::InvalidArgument(
-                "wait_for needs exactly one of text, selector, ref".into(),
-            ));
-        }
+        opts.validate()?;
         let timeout = opts.timeout_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
         let mark = self.mark();
         let start = Instant::now();
