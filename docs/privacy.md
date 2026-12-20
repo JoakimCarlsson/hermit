@@ -57,6 +57,10 @@ capture mode, which redacts cookies and credentials).
 ### Disabled features (one merged `--disable-features`)
 
 Always: `MediaRouter`, `Translate` (no Cast discovery, no translate service).
+In headless and offscreen mode also, privacy defaults or not: `FedCm`,
+`WebIdentityDigitalCredentials`, `WebIdentityDigitalCredentialsCreation`. That
+is a crash guard, not privacy: their dialogs need a window and kill a windowless
+helper (see "Browser UI that needs a window" in [cef-runtime.md](cef-runtime.md)).
 With the privacy defaults, also:
 
 | Feature | Reason |

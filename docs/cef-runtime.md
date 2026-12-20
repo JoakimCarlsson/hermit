@@ -174,6 +174,88 @@ closes them, and checks with `xprop` that the helper owns no more top-level X
 windows than before (it prints a note and skips that check without a display
 or `xprop`).
 
+## Browser UI that needs a window
+
+Chromium's own dialogs (the FedCM account chooser, web-modal dialogs, print
+preview) are views bubbles that need a native window. A windowless browser
+(headless and offscreen mode) has none, so such a dialog either dereferences a
+null view and kills the helper, or waits for a window that never comes. Three
+real cases were found, all reproduced and fixed:
+
+* **FedCM** (`navigator.credentials.get({identity})`, the "Sign in with
+  Google" prompt). With the profile signed in to the identity provider, Chromium
+  calls `IdentityDialogController::TrySetAccountView` with no view and the
+  helper dies with SIGSEGV on the UI thread. Reproduced with a local fixture
+  (`crates/hermit-engine/tests/dialogs.rs`: a relying party on `localhost` and
+  an identity provider on `127.0.0.1` serving `/.well-known/web-identity`, the
+  config, an accounts endpoint and a `Set-Login: logged-in` page; `localhost`
+  is a secure context). Fix: `FedCm` is in `WINDOWLESS_DISABLED_FEATURES`
+  (`privacy.rs`), passed in headless and offscreen mode only. `FedCm` is the
+  `BASE_FEATURE` that gates the Blink runtime feature behind
+  `navigator.credentials.get({identity})`; with it off `IdentityCredential` is
+  not defined, the `identity` option is not recognised and the promise rejects
+  at once with `NotSupportedError: FedCM is not supported.`, so sites fall back
+  to their own sign-in button. Window mode keeps FedCM.
+* **Digital Credentials** (`navigator.credentials.get({digital})`). Chromium
+  shows a safety interstitial as a web-modal dialog first and crashes with
+  SIGTRAP in `views::DialogDelegate::GetDialogWidgetInitParams`. Fix:
+  `WebIdentityDigitalCredentials` and `WebIdentityDigitalCredentialsCreation`
+  in the same list; the request then rejects with `NotSupportedError`.
+* **`window.print()`** did not crash but blocked the page's renderer for good
+  (the page stopped answering CDP) while Chromium waited for a print preview
+  window. Fix: in windowless modes the client has a print handler whose
+  `on_print_dialog` cancels the dialog; `window.print()` returns at once.
+  `Page.printToPDF` is not affected.
+
+A helper can still die for reasons outside hermit (a Chromium bug, the
+out-of-memory killer). `Helper::try_wait` tells a host how the process ended, so
+it can start a new one; Oryn does (see its `oryn-browser` crate). Because a kill
+loses what Chromium had not written yet, the helper flushes the cookie store
+every three seconds (`host/storage.rs`) instead of leaving it to Chromium's
+30-second batches; local storage is committed about five seconds after a write
+and is not flushed on demand.
+
+Other dialog-needing features were probed one by one with a tiny page each (the
+`probe_table` test in `tests/dialogs.rs`, run with
+`cargo test -p hermit-engine --test dialogs probe_table -- --ignored --nocapture`,
+`PROBE_MODE=headless|offscreen`, `PROBE_ONLY=name,name`). The result is the same
+in headless and offscreen mode. "Pending" means the promise never settles,
+because the prompt that would answer it has no window: not a crash, but the
+feature cannot be used.
+
+| Probe | Helper | What the page sees |
+| --- | --- | --- |
+| FedCM, signed in to the IdP | crashed, now fixed | `NotSupportedError: FedCM is not supported.` |
+| Digital Credentials | crashed, now fixed | `NotSupportedError` |
+| `window.print()` | page hung, now fixed | returns |
+| WebAuthn `create`, `get`, conditional `get` | alive | pending |
+| `showOpenFilePicker`, `showSaveFilePicker`, `showDirectoryPicker` | alive | pending |
+| `<input type=file>` click, color, date and `<select>` clicks, `showPicker()` | alive | no popup is drawn; nothing is thrown |
+| Notification permission, geolocation, clipboard `read`, MIDI sysex, `getScreenDetails`, `queryLocalFonts`, `IdleDetector`, WebOTP | alive | pending |
+| camera, microphone | alive | `NotFoundError` (no device) |
+| screen capture (`getDisplayMedia`) | alive | `NotAllowedError` |
+| Payment Request | alive | `AbortError` |
+| `navigator.share`, Web Bluetooth | alive | API not present |
+| WebUSB, Web Serial | alive | `NotFoundError: No device selected` |
+| WebHID | alive | resolves with no devices |
+| EyeDropper, Remote Playback, Presentation API | alive | `AbortError`, `NotAllowedError`, `NotFoundError` |
+| password credential `get`, `requestStorageAccess`, `registerProtocolHandler` | alive | resolves (`null`, `undefined`, no error) |
+| `window.open`, popup features | alive | a new windowless tab |
+| fullscreen (page, video), Document Picture-in-Picture | alive | resolves; no window appears |
+| Picture-in-Picture of a video | alive | `NotSupportedError` |
+| pointer lock | alive | `UnknownError` |
+| `alert`, `confirm`, `prompt` | alive | return at once (`confirm` false, `prompt` null) |
+| `beforeunload` handler | alive | navigation proceeds without a prompt |
+| HTTP basic auth (401 with `WWW-Authenticate`) | alive | navigation ends on `chrome-error://chromewebdata/`; credentials cannot be given |
+| download link | alive | page stays; the download is handled by `hermit-agent` |
+| `mailto:` and unknown scheme navigation | alive | `chrome-error://chromewebdata/` |
+| `window.close()` on the only tab | helper exits with status 0 | by design, see "Tabs in headless and offscreen mode" |
+
+Not probed: HTTPS client-certificate requests and certificate-error
+interstitials (they need a TLS fixture), and `Target.createTarget` windows (see
+the next section).
+
+
 ## Media and codecs
 
 Video that does not play in the helper has had two causes.

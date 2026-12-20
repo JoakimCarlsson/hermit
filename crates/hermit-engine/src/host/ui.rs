@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use cef::rc::Rc;
-use cef::{ImplTask, Task, ThreadId, WrapTask, post_task, wrap_task};
+use cef::{ImplTask, Task, ThreadId, WrapTask, post_delayed_task, post_task, wrap_task};
 
 /// A closure that runs once on the UI thread.
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -36,4 +36,10 @@ wrap_task! {
 pub fn post(job: impl FnOnce() + Send + 'static) {
     let mut task = UiTask::new(Arc::new(Mutex::new(Some(Box::new(job) as Job))));
     post_task(ThreadId::UI, Some(&mut task));
+}
+
+/// Queues `job` to run on the CEF UI thread after `delay_ms` milliseconds.
+pub fn post_later(delay_ms: i64, job: impl FnOnce() + Send + 'static) {
+    let mut task = UiTask::new(Arc::new(Mutex::new(Some(Box::new(job) as Job))));
+    post_delayed_task(ThreadId::UI, Some(&mut task), delay_ms);
 }

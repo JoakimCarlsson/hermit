@@ -50,6 +50,25 @@ pub const PERFORMANCE_CLASS_SWITCH: (&str, &str) = ("optimization-guide-performa
 /// Features that are disabled whatever the privacy setting is.
 pub const BASE_DISABLED_FEATURES: &[&str] = &["MediaRouter", "Translate"];
 
+/// Features disabled in headless and offscreen mode because their browser UI
+/// needs a window.
+///
+/// `FedCm` is the browser-mediated "Sign in with Google" prompt
+/// (`navigator.credentials.get({identity})`). Its account chooser is a views
+/// bubble that a windowless browser cannot host: with a profile signed in to the
+/// identity provider Chromium dereferences a null view in
+/// `IdentityDialogController::TrySetAccountView` and the helper dies with
+/// SIGSEGV. The Digital Credentials API (`WebIdentityDigitalCredentials`, and
+/// its `Creation` twin) shows a web-modal views dialog first and crashes the
+/// same way (SIGTRAP in `DialogDelegate::GetDialogWidgetInitParams`). Window
+/// mode keeps the features. This is a crash guard, not a privacy measure, so it
+/// applies with `--allow-vendor-services` too.
+pub const WINDOWLESS_DISABLED_FEATURES: &[&str] = &[
+    "FedCm",
+    "WebIdentityDigitalCredentials",
+    "WebIdentityDigitalCredentialsCreation",
+];
+
 /// Features disabled in addition to [`BASE_DISABLED_FEATURES`] by the privacy defaults.
 ///
 /// Each name was found in the Chromium 158 build as the stringified name of a
@@ -110,9 +129,15 @@ pub const GOOGLE_API_ENV: &[&str] = &[
 pub type Switch = (&'static str, Option<String>);
 
 /// Joins feature names into the value of `--disable-features`.
+///
+/// `private` adds [`PRIVACY_DISABLED_FEATURES`] and `windowless` adds
+/// [`WINDOWLESS_DISABLED_FEATURES`] to [`BASE_DISABLED_FEATURES`].
 #[must_use]
-pub fn disable_features_value(private: bool) -> String {
+pub fn disable_features_value(private: bool, windowless: bool) -> String {
     let mut names: Vec<&str> = BASE_DISABLED_FEATURES.to_vec();
+    if windowless {
+        names.extend_from_slice(WINDOWLESS_DISABLED_FEATURES);
+    }
     if private {
         names.extend_from_slice(PRIVACY_DISABLED_FEATURES);
     }
@@ -146,7 +171,10 @@ pub fn browser_switches(options: &CliOptions, has_display: bool) -> Vec<Switch> 
     }
     switches.push((
         "disable-features",
-        Some(disable_features_value(!options.allow_vendor_services)),
+        Some(disable_features_value(
+            !options.allow_vendor_services,
+            options.mode != crate::cli::Mode::Window,
+        )),
     ));
     if let Some(path) = &options.net_log {
         switches.push(("log-net-log", Some(path.to_string_lossy().into_owned())));
@@ -208,6 +236,18 @@ mod tests {
         }
         assert_eq!(
             find(&switches, "disable-features"),
+            Some(&Some(format!(
+                "MediaRouter,Translate,{}",
+                WINDOWLESS_DISABLED_FEATURES.join(",")
+            )))
+        );
+        let window = CliOptions {
+            allow_vendor_services: true,
+            mode: Mode::Window,
+            ..CliOptions::default()
+        };
+        assert_eq!(
+            find(&browser_switches(&window, false), "disable-features"),
             Some(&Some("MediaRouter,Translate".to_string()))
         );
         assert!(environment(&options).is_empty());
@@ -230,6 +270,7 @@ mod tests {
         for feature in BASE_DISABLED_FEATURES
             .iter()
             .chain(PRIVACY_DISABLED_FEATURES)
+            .chain(WINDOWLESS_DISABLED_FEATURES)
         {
             assert!(names.contains(feature), "{feature}");
         }

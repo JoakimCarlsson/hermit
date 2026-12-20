@@ -6,6 +6,7 @@ mod input;
 mod prefs;
 mod process;
 mod state;
+mod storage;
 mod ui;
 mod views;
 

@@ -15,7 +15,7 @@ use hermit_engine::cli::{CliOptions, Mode};
 use hermit_engine::privacy::{self, Switch};
 
 use super::state;
-use super::{handlers, prefs, views};
+use super::{handlers, prefs, storage, views};
 
 /// Returns the Chromium switches (name, optional value) for the browser process.
 pub fn browser_switches(options: &CliOptions) -> Vec<Switch> {
@@ -47,12 +47,14 @@ wrap_browser_process_handler! {
     pub struct HermitBrowserProcess;
 
     impl BrowserProcessHandler {
-        /// Creates the browser once the CEF context is ready.
+        /// Creates the browser once the CEF context is ready, and starts the
+        /// periodic flush of the cookie store.
         fn on_context_initialized(&self) {
             let options = &state::shared().options;
             if !options.allow_vendor_services {
                 prefs::apply_and_report();
             }
+            storage::keep_cookies_flushed();
             match options.mode {
                 Mode::Window => views::open_window(&options.url, options.width, options.height),
                 Mode::Headless | Mode::Offscreen => open_windowless(),

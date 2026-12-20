@@ -11,11 +11,12 @@ use cef::{
     Browser, BrowserSettings, CefString, Client, ContextMenuHandler, ContextMenuParams, CursorInfo,
     CursorType, DictionaryValue, DisplayHandler, Frame, ImplBrowser, ImplClient,
     ImplContextMenuHandler, ImplDisplayHandler, ImplFrame, ImplLifeSpanHandler, ImplMenuModel,
-    ImplRenderHandler, LifeSpanHandler, MenuModel, PaintElementType, PopupFeatures, Rect,
-    RenderHandler, ScreenInfo, WindowInfo, WindowOpenDisposition, WrapClient,
-    WrapContextMenuHandler, WrapDisplayHandler, WrapLifeSpanHandler, WrapRenderHandler,
+    ImplPrintDialogCallback, ImplPrintHandler, ImplRenderHandler, LifeSpanHandler, MenuModel,
+    PaintElementType, PopupFeatures, PrintDialogCallback, PrintHandler, Rect, RenderHandler,
+    ScreenInfo, WindowInfo, WindowOpenDisposition, WrapClient, WrapContextMenuHandler,
+    WrapDisplayHandler, WrapLifeSpanHandler, WrapPrintHandler, WrapRenderHandler,
     quit_message_loop, wrap_client, wrap_context_menu_handler, wrap_display_handler,
-    wrap_life_span_handler, wrap_render_handler,
+    wrap_life_span_handler, wrap_print_handler, wrap_render_handler,
 };
 use hermit_engine::cli::Mode;
 use hermit_engine::protocol::{self, Cursor, HelperMessage, Title, UrlChange};
@@ -314,12 +315,34 @@ wrap_context_menu_handler! {
     }
 }
 
+wrap_print_handler! {
+    pub struct HermitPrint;
+
+    impl PrintHandler {
+        /// Cancels every print dialog: a windowless browser has no window for the
+        /// print preview, and the page's `window.print()` call would block its
+        /// renderer for good waiting for it.
+        fn on_print_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _has_selection: ::std::os::raw::c_int,
+            callback: Option<&mut PrintDialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            1
+        }
+    }
+}
+
 wrap_client! {
     pub struct HermitClient {
         render: RenderHandler,
         display: DisplayHandler,
         life_span: LifeSpanHandler,
         context_menu: ContextMenuHandler,
+        print: PrintHandler,
     }
 
     impl Client {
@@ -342,15 +365,22 @@ wrap_client! {
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(self.context_menu.clone())
         }
+
+        /// Returns the print handler in windowless modes only; window mode
+        /// keeps Chromium's own print preview.
+        fn print_handler(&self) -> Option<PrintHandler> {
+            windowless().then(|| self.print.clone())
+        }
     }
 }
 
-/// Builds the client with all four handlers.
+/// Builds the client with all five handlers.
 pub fn new_client() -> Client {
     HermitClient::new(
         HermitRender::new(),
         HermitDisplay::new(),
         HermitLifeSpan::new(),
         HermitContextMenu::new(),
+        HermitPrint::new(),
     )
 }

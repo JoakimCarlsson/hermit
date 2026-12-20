@@ -364,3 +364,60 @@ fn right_click_fires_contextmenu_without_menu_errors() {
     let _ = std::fs::remove_file(&stderr_path);
     assert!(!stderr.contains("context menu"), "{stderr}");
 }
+
+/// Opens a CDP socket on the first page target of a running helper.
+///
+/// # Panics
+///
+/// Panics when the helper has no page target or the socket cannot connect.
+fn first_page_socket(
+    port: u16,
+) -> tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>> {
+    let list = cdp::http_get(port, "/json/list").unwrap();
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let url = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["type"] == "page")
+        .and_then(|target| target["webSocketDebuggerUrl"].as_str())
+        .unwrap()
+        .to_string();
+    tungstenite::connect(url).unwrap().0
+}
+
+/// A persistent cookie set a few seconds before the helper is killed with
+/// SIGKILL is still in the profile afterwards, because the helper flushes the
+/// cookie store every few seconds instead of leaving it to Chromium's 30-second
+/// batches.
+#[test]
+fn cookies_survive_a_kill() {
+    let profile = ScratchProfile::new("cookie-kill");
+    let helper = Helper::spawn(options(Mode::Headless, &profile)).unwrap();
+    let mut socket = first_page_socket(helper.cdp_port());
+    cdp_call(
+        &mut socket,
+        1,
+        "Network.setCookie",
+        serde_json::json!({
+            "name": "kept", "value": "yes", "domain": "127.0.0.1", "path": "/",
+            "expires": 4_102_444_800_u64
+        }),
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    let pid = helper.pid();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    drop(socket);
+    drop(helper);
+    let helper = Helper::spawn(options(Mode::Headless, &profile)).unwrap();
+    let mut socket = first_page_socket(helper.cdp_port());
+    let cookies = cdp_call(
+        &mut socket,
+        1,
+        "Network.getAllCookies",
+        serde_json::json!({}),
+    );
+    assert!(cookies.to_string().contains("kept"), "{cookies}");
+    drop(socket);
+    helper.shutdown().unwrap();
+}

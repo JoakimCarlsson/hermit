@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -349,6 +349,17 @@ impl Helper {
     #[must_use]
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Reports how the helper process ended, without blocking: `None` while
+    /// it still runs. The first call after the exit reaps the process, so
+    /// later calls return the same status again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LauncherError::Io`] when the operating system cannot say.
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        Ok(self.child.try_wait()?)
     }
 
     /// Sends a message to the helper.

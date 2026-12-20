@@ -2,7 +2,7 @@
 //! request/response correlation and event subscription.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,6 +47,8 @@ struct Inner {
     outgoing: mpsc::UnboundedSender<Message>,
     /// Fan-out of events to subscribers.
     events: broadcast::Sender<Event>,
+    /// Set once the connection is gone; commands sent afterwards fail at once.
+    closed: AtomicBool,
 }
 
 /// Handle to a CDP websocket connection. Cheap to clone.
@@ -168,6 +170,7 @@ impl Cdp {
             pending: Mutex::new(HashMap::new()),
             outgoing,
             events,
+            closed: AtomicBool::new(false),
         });
         tokio::spawn(async move {
             while let Some(message) = outgoing_rx.recv().await {
@@ -211,6 +214,10 @@ impl Cdp {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.inner.pending).insert(id, tx);
+        if self.inner.closed.load(Ordering::SeqCst) {
+            self.forget(id);
+            return Err(Error::Closed("websocket closed".into()));
+        }
         let mut frame = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             frame["sessionId"] = Value::String(s.to_string());
@@ -274,8 +281,11 @@ impl Inner {
         }
     }
 
-    /// Fails every pending command because the connection is gone.
+    /// Fails every pending command because the connection is gone, and makes
+    /// every later command fail at once: a command sent after the drain would
+    /// otherwise wait for an answer that cannot come.
     fn fail_all(&self, reason: &str) {
+        self.closed.store(true, Ordering::SeqCst);
         let drained: Vec<_> = lock(&self.pending).drain().map(|(_, tx)| tx).collect();
         for tx in drained {
             let _ = tx.send(Err(Error::Closed(reason.to_string())));
