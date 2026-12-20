@@ -1,8 +1,10 @@
 //! The `run` sandbox: an async JavaScript script executed in QuickJS with
 //! `page` and `browser` handles whose methods map to the page actions.
 //!
-//! One wall-clock budget covers the whole script (an interrupt handler stops
-//! busy loops, a timeout stops never-resolving awaits) and the JS heap is
+//! The budget is a quiet-time limit: the script is stopped once it has gone
+//! that long without starting or finishing a browser call (an interrupt
+//! handler stops busy loops, a watcher stops never-resolving awaits), and
+//! never runs longer than [`MAX_TOTAL`]. The JS heap is
 //! limited to [`MEMORY_LIMIT`] bytes. Scripts get back small summaries of
 //! each action, not diffs; [`run`] attaches a single final diff of the active
 //! page versus before the script.
@@ -27,8 +29,12 @@ use crate::snapshot::SnapshotOptions;
 /// Heap limit of the sandbox runtime in bytes (64 MiB).
 pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// Default wall-clock budget of a script.
+/// Default budget of a script: how long it may go without starting or
+/// finishing a browser call.
 pub const DEFAULT_BUDGET: Duration = Duration::from_secs(30);
+
+/// Longest a script may run in total, however busy its browser calls keep it.
+pub const MAX_TOTAL: Duration = Duration::from_secs(600);
 
 /// JavaScript stack limit of the sandbox in bytes.
 const STACK_LIMIT: usize = 512 * 1024;
@@ -108,7 +114,8 @@ const PRELUDE: &str = r#"
 /// Limits of one script run.
 #[derive(Clone, Debug)]
 pub struct RunOptions {
-    /// Wall-clock budget for the whole script.
+    /// How long the script may go without starting or finishing a browser
+    /// call before it is stopped.
     pub budget: Duration,
     /// JS heap limit in bytes.
     pub memory_limit: usize,
@@ -232,6 +239,28 @@ fn checked_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
     }
 }
 
+/// The id of a tab already showing `url`, ignoring a trailing slash and a
+/// fragment; `None` for an empty or `about:` address or when no tab shows it.
+///
+/// # Errors
+/// Fails when the tab list cannot be read.
+async fn open_tab_at(browser: &Browser, url: &str) -> Result<Option<String>> {
+    let key = |u: &str| {
+        let u = u.split('#').next().unwrap_or(u);
+        u.trim_end_matches('/').to_string()
+    };
+    let wanted = key(url);
+    if wanted.is_empty() || wanted.starts_with("about:") {
+        return Ok(None);
+    }
+    Ok(browser
+        .tabs()
+        .await?
+        .into_iter()
+        .find(|tab| key(&tab.url) == wanted)
+        .map(|tab| tab.id))
+}
+
 /// Condenses an action outcome into the small value scripts receive.
 fn summary(o: &Outcome) -> Value {
     json!({"message": o.message})
@@ -246,9 +275,12 @@ async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> 
     match name {
         "tabs" => Ok(serde_json::to_value(browser.tabs().await?)?),
         "open" => {
-            let page = browser
-                .open_quick(opt_str(args, "url").unwrap_or(""))
-                .await?;
+            let url = opt_str(args, "url").unwrap_or("");
+            if let Some(tab) = open_tab_at(browser, url).await? {
+                browser.select(&tab).await?;
+                return Ok(json!({"id": tab, "reused": true}));
+            }
+            let page = browser.open_quick(url).await?;
             Ok(json!({"id": page.id()}))
         }
         "close" => {
@@ -446,28 +478,100 @@ async fn bridge(browser: &Browser, name: &str, args: &str) -> String {
     }
 }
 
+/// When the script began, when it last started or finished a browser call
+/// and how many calls are under way. It is out of time once it has been
+/// quiet, with no call under way, for its budget, or has run for
+/// [`MAX_TOTAL`].
+#[derive(Clone)]
+struct Clock {
+    /// When the script began.
+    start: Instant,
+    /// Last start or end of a browser call, and the calls under way.
+    state: Arc<Mutex<(Instant, usize)>>,
+    /// Allowed quiet time.
+    budget: Duration,
+}
+
+impl Clock {
+    /// A clock starting now with `budget` of allowed quiet time.
+    fn new(budget: Duration) -> Clock {
+        let now = Instant::now();
+        Clock {
+            start: now,
+            state: Arc::new(Mutex::new((now, 0))),
+            budget,
+        }
+    }
+
+    /// Records a browser call starting now.
+    fn begin(&self) {
+        let mut state = lock(&self.state);
+        *state = (Instant::now(), state.1 + 1);
+    }
+
+    /// Records a browser call finishing now.
+    fn end(&self) {
+        let mut state = lock(&self.state);
+        *state = (Instant::now(), state.1.saturating_sub(1));
+    }
+
+    /// When the script runs out of time if nothing changes.
+    fn deadline(&self) -> Instant {
+        let (last, busy) = *lock(&self.state);
+        let cap = self.start + MAX_TOTAL;
+        if busy > 0 {
+            cap
+        } else {
+            (last + self.budget).min(cap)
+        }
+    }
+
+    /// Whether the script is out of time.
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline()
+    }
+
+    /// Resolves once the script is out of time, looking at least once a
+    /// second.
+    async fn expiry(&self) {
+        while !self.expired() {
+            let left = self.deadline().saturating_duration_since(Instant::now());
+            tokio::time::sleep(left.min(Duration::from_secs(1)) + Duration::from_millis(50)).await;
+        }
+    }
+}
+
 /// Evaluates the script inside a fresh runtime and returns its JSON result
-/// text, or an error description.
+/// text, or an error description; an empty description means the script ran
+/// out of time while awaiting.
 async fn execute(
     browser: Browser,
     script: String,
     opts: RunOptions,
     logs: Arc<Mutex<Vec<String>>>,
+    clock: Clock,
 ) -> std::result::Result<String, String> {
     let rt = AsyncRuntime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(opts.memory_limit).await;
     rt.set_max_stack_size(STACK_LIMIT).await;
-    let deadline = Instant::now() + opts.budget;
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)))
+    let interrupt_clock = clock.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || interrupt_clock.expired())))
         .await;
     let ctx = AsyncContext::full(&rt).await.map_err(|e| e.to_string())?;
+    let call_clock = clock.clone();
     let run = ctx.async_with(async move |ctx: Ctx<'_>| {
         let call_browser = browser.clone();
         let call = Function::new(
             ctx.clone(),
             Async(move |name: String, args: String| {
                 let b = call_browser.clone();
-                async move { bridge(&b, &name, &args).await }
+                let c = call_clock.clone();
+                async move {
+                    c.begin();
+                    let answer = bridge(&b, &name, &args).await;
+                    c.end();
+                    answer
+                }
             }),
         )
         .catch(&ctx)
@@ -509,11 +613,9 @@ async fn execute(
             .catch(&ctx)
             .map_err(|e| e.to_string())
     });
-    let timed = tokio::time::timeout(opts.budget + Duration::from_millis(250), run).await;
-    match timed {
-        Ok(Ok(result)) => result,
-        Ok(Err(e)) => Err(format!("{e:?}")),
-        Err(_) => Err(String::new()),
+    tokio::select! {
+        result = run => result.map_err(|e| format!("{e:?}")).and_then(|r| r),
+        () = clock.expiry() => Err(String::new()),
     }
 }
 
@@ -533,35 +635,24 @@ pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<Ru
     let mark = page.mark();
     let start_tab = page.id().to_string();
     let logs = Arc::new(Mutex::new(Vec::new()));
-    let started = Instant::now();
+    let clock = Clock::new(opts.budget);
     let handle = tokio::runtime::Handle::current();
-    let (b, s, o, l) = (
+    let (b, s, o, l, c) = (
         browser.clone(),
         script.to_string(),
         opts.clone(),
         logs.clone(),
+        clock.clone(),
     );
-    let joined = tokio::task::spawn_blocking(move || handle.block_on(execute(b, s, o, l))).await;
+    let joined = tokio::task::spawn_blocking(move || handle.block_on(execute(b, s, o, l, c))).await;
     let raw = joined.map_err(|e| Error::Script(format!("sandbox thread failed: {e}")))?;
-    let elapsed = started.elapsed();
-    let budget_hit = elapsed >= opts.budget;
+    let elapsed = clock.start.elapsed();
     let (value, error) = match raw {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(v) => (Some(v), None),
             Err(e) => (None, Some(format!("result is not JSON: {e}"))),
         },
-        Err(e) if budget_hit => (
-            None,
-            Some(format!(
-                "script exceeded the wall-clock budget of {} ms{}",
-                opts.budget.as_millis(),
-                if e.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({e})")
-                }
-            )),
-        ),
+        Err(e) if clock.expired() => (None, Some(out_of_time(&opts, elapsed, &e))),
         Err(e) => (None, Some(e)),
     };
     let outcome = final_outcome(browser, &mark, &start_tab, opts.diff).await;
@@ -573,6 +664,25 @@ pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<Ru
         outcome,
         elapsed_ms: elapsed.as_millis() as u64,
     })
+}
+
+/// The error of a script stopped for time: quiet for its budget, or at
+/// [`MAX_TOTAL`], with the script's own error `e` when there was one.
+fn out_of_time(opts: &RunOptions, elapsed: Duration, e: &str) -> String {
+    let why = if elapsed >= MAX_TOTAL {
+        format!("it ran for the maximum of {} ms", MAX_TOTAL.as_millis())
+    } else {
+        format!(
+            "it went {} ms without starting or finishing a browser call",
+            opts.budget.as_millis()
+        )
+    };
+    let detail = if e.is_empty() {
+        String::new()
+    } else {
+        format!(" ({e})")
+    };
+    format!("script exceeded the wall-clock budget: {why}{detail}")
 }
 
 /// Settles and diffs the active page against the pre-script mark; when the

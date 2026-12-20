@@ -344,9 +344,12 @@ impl Page {
 
     /// Sets the content of the element `reference` to `text`, replacing it.
     /// Inputs and textareas get their value set with `input` and `change`
-    /// fired; a contenteditable editor has its content selected and the text
-    /// inserted with real input events (`\n` becomes a line break, never a
-    /// submit) so framework editors see it. The result is read back.
+    /// fired; a contenteditable editor is emptied with real Control+A and
+    /// Delete key presses, so editors that keep their own selection (Lexical,
+    /// ProseMirror) drop the old content, and the text is then inserted with
+    /// real input events (`\n` becomes a line break, never a submit). The
+    /// result is read back, and an editor that still holds other content is
+    /// emptied and filled once more.
     ///
     /// # Errors
     /// Fails for unusable refs and returns [`Error::Page`] when the element's
@@ -355,13 +358,18 @@ impl Page {
         let mark = self.mark();
         let (n, object) = self.resolve(reference).await?;
         let kind = self.call_on(&object, FILL_JS, vec![json!(text)]).await?;
-        if kind == json!("editable") {
-            self.insert_lines(text).await?;
+        let editable = kind == json!("editable");
+        if editable {
+            self.replace_editable(text).await?;
         }
-        let got = self.call_on(&object, CONTENT_JS, vec![]).await?;
-        let got = got.as_str().unwrap_or_default();
         let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        if squash(got) != squash(text) {
+        let mut got = self.content_of(&object).await?;
+        if editable && squash(&got) != squash(text) {
+            self.call_on(&object, FILL_JS, vec![json!(text)]).await?;
+            self.replace_editable(text).await?;
+            got = self.content_of(&object).await?;
+        }
+        if squash(&got) != squash(text) {
             return Err(Error::Page(format!(
                 "fill of {} did not take: expected {text:?}, element holds {got:?}",
                 format_ref(n)
@@ -376,8 +384,31 @@ impl Page {
         .await
     }
 
-    /// Inserts `text` at the selection with `Input.insertText`, replacing the
-    /// selection, with a Shift+Enter line break between its lines.
+    /// Reads the text a field or editor holds.
+    ///
+    /// # Errors
+    /// Fails when the element is gone or the browser rejects the call.
+    async fn content_of(&self, object: &str) -> Result<String> {
+        let got = self.call_on(object, CONTENT_JS, vec![]).await?;
+        Ok(got.as_str().unwrap_or_default().to_string())
+    }
+
+    /// Empties the focused editor with Control+A and Delete, then inserts
+    /// `text` with [`Self::insert_lines`].
+    ///
+    /// # Errors
+    /// Fails when the browser rejects the key or input events.
+    async fn replace_editable(&self, text: &str) -> Result<()> {
+        self.send_chord(&parse_chord("Control+a", &[])?).await?;
+        self.send_chord(&parse_chord("Delete", &[])?).await?;
+        self.insert_lines(text).await
+    }
+
+    /// Inserts `text` at the selection with `Input.insertText`, with a
+    /// Shift+Enter line break between its lines.
+    ///
+    /// # Errors
+    /// Fails when the browser rejects the key or input events.
     async fn insert_lines(&self, text: &str) -> Result<()> {
         let shift_enter = parse_chord("Shift+Enter", &[])?;
         for (i, line) in text.split('\n').enumerate() {
@@ -386,8 +417,6 @@ impl Page {
             }
             if !line.is_empty() {
                 self.call("Input.insertText", json!({"text": line})).await?;
-            } else if i == 0 {
-                self.send_chord(&parse_chord("Delete", &[])?).await?;
             }
         }
         Ok(())

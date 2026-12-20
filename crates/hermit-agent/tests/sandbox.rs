@@ -211,24 +211,58 @@ async fn never_resolving_await_exceeds_budget() {
     env.close().await;
 }
 
-/// The budget covers the whole script, including slow page actions.
+/// A slow page action is not cut off by the budget, which counts only time
+/// without a browser call under way; quiet time after it still is.
 #[tokio::test(flavor = "multi_thread")]
-async fn budget_covers_slow_actions() {
+async fn budget_spares_slow_actions() {
     let env = Env::at("basic.html").await;
-    let started = Instant::now();
     let out = run(
         &env.browser,
-        "await page.waitFor({ selector: '#never', timeout: 20000 });",
+        "try { await page.waitFor({ selector: '#never', timeout: 2000 }); } catch (e) { log('waited'); } await new Promise(() => {});",
         budget(800),
     )
     .await
     .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(8),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(out.logs, vec!["waited".to_string()]);
     assert!(out.error.expect("error").contains("budget"));
+    env.close().await;
+}
+
+/// A script that keeps calling the browser runs past its budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_script_runs_past_budget() {
+    let env = Env::at("basic.html").await;
+    let started = Instant::now();
+    let out = run(
+        &env.browser,
+        "for (let i = 0; i < 8; i++) { await page.url(); await sleep(250); } return 'done';",
+        budget(600),
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(1800));
+    assert_eq!(
+        out.value,
+        Some(serde_json::json!("done")),
+        "{:?}",
+        out.error
+    );
+    env.close().await;
+}
+
+/// `browser.open` of an address a tab already shows switches to that tab
+/// instead of opening another.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_reuses_tab_at_same_address() {
+    let env = Env::at("basic.html?reuse-probe").await;
+    let url = env.url("basic.html?reuse-probe/");
+    let script = format!("return await browser.open('{url}');");
+    let out = run(&env.browser, &script, RunOptions::default())
+        .await
+        .unwrap();
+    let v = out.value.expect("value");
+    assert_eq!(v["id"], serde_json::json!(env.page.id()), "{v}");
+    assert_eq!(v["reused"], serde_json::json!(true), "{v}");
     env.close().await;
 }
 
