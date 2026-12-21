@@ -74,3 +74,19 @@ pub fn apply_and_report() {
         );
     }
 }
+
+/// Turns printing off where CEF has no print handler (macOS and Windows), so
+/// `window.print()` in a windowless browser returns at once instead of
+/// blocking the renderer on a system print dialog that has no window.
+/// Linux cancels the dialog in the print handler instead.
+pub fn disable_native_printing() {
+    if cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(context) = request_context_get_global_context() else {
+        return;
+    };
+    if let Some(failure) = set_one(&context, "printing.enabled", PrefValue::Bool(false)) {
+        eprintln!("hermit: printing not turned off: {failure}");
+    }
+}

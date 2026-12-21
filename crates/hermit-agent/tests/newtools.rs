@@ -493,18 +493,18 @@ async fn sandbox_has_the_new_methods() {
         await page.click({{ x: 350, y: 220 }});
         const point = await page.read({{ selector: "#ptout" }});
         const input = (await page.grep("Attachment"))[0].match(/\[ref=(e\d+)\]/)[1];
-        await page.upload(input, ["{}"]);
+        await page.upload(input, [{:?}]);
         const info = await page.read({{ selector: "#fileinfo" }});
         const src = (await page.grep('text "Drag me"'))[0].match(/\[ref=(e\d+)\]/)[1];
         const dst = (await page.grep('text "Drop here"'))[0].match(/\[ref=(e\d+)\]/)[1];
         await page.drag(src, dst);
         const dropped = await page.read({{ selector: "#dragout" }});
-        const saved = await page.pdf("{}");
+        const saved = await page.pdf({:?});
         return {{ hits: hits.length, again: again.message, switchHits, text, md, links, point, info, dropped, saved, downloads: await page.downloads() }};
         "##,
         env.url("controls.html"),
-        file.display(),
-        pdf.display()
+        file,
+        pdf
     );
     let out = run(&env.browser, &script, RunOptions::default())
         .await

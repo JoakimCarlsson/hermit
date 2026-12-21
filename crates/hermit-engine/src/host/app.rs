@@ -54,6 +54,9 @@ wrap_browser_process_handler! {
             if !options.allow_vendor_services {
                 prefs::apply_and_report();
             }
+            if options.mode != Mode::Window {
+                prefs::disable_native_printing();
+            }
             storage::keep_cookies_flushed();
             if options.adblock && options.adblock_lists.is_empty() {
                 fetch::start();

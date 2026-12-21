@@ -79,3 +79,9 @@ jobs:
       - if: failure()
         name: Show the helper's Chromium logs
         run: find ~/.cache/scratch/hermit -name hermit-cef.log -exec sh -c 'echo "== $1"; tail -n 60 "$1"' _ {} \; || true
+      - if: failure() && runner.os == 'macOS'
+        name: Show the app bundle and why its subprocesses did not start
+        run: |
+          find build/debug/hermit.app -maxdepth 4 | head -40
+          codesign --verify --deep --strict -v build/debug/hermit.app || true
+          /usr/bin/log show --last 30m --style compact --predicate 'eventMessage CONTAINS[c] "hermit Helper"' | tail -n 60 || true

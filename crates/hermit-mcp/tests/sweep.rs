@@ -314,7 +314,7 @@ fn reading_and_page_tools() {
 
     let download = s.find("link \"Download note\"");
     let clicked = s.ok("click", json!({"ref": download}));
-    let saved = s.profile.join("dl/note.txt");
+    let saved = s.profile.join("dl").join("note.txt");
     assert!(
         clicked.text.contains(&saved.display().to_string()),
         "{}",
