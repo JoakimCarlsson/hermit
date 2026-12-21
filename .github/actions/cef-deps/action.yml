@@ -10,7 +10,7 @@ runs:
     - if: runner.os == 'macOS'
       shell: bash
       run: brew install ninja
-    - uses: actions/cache@v4
+    - uses: actions/cache@v6
       with:
         path: .cef
         key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}

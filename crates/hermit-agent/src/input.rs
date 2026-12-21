@@ -2,7 +2,7 @@
 //! check or uncheck, drag and drop, and file upload.
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
@@ -227,7 +227,7 @@ impl Page {
         }
         let mut files: Vec<String> = Vec::new();
         for p in paths {
-            let absolute: PathBuf = std::fs::canonicalize(p)
+            let absolute: PathBuf = crate::downloads::canonical(Path::new(p))
                 .map_err(|e| Error::NotFound(format!("upload file {p}: {e}")))?;
             files.push(absolute.display().to_string());
         }

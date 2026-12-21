@@ -27,7 +27,7 @@ async fn download_is_reported_with_its_path() {
     let tools = ToolSet::connect_with(env.endpoint(), options)
         .await
         .unwrap();
-    let dir = std::fs::canonicalize(&dir).unwrap();
+    let dir = hermit_agent::downloads::canonical(&dir).unwrap();
     tools
         .call("navigate", json!({"url": env.url("download.html")}))
         .await
@@ -61,12 +61,8 @@ async fn download_is_reported_with_its_path() {
     assert_eq!(tools.browser().downloads().len(), 2);
     assert_eq!(tools.browser().download_dir(), dir);
     let pdf = tools.call("pdf", json!({})).await.unwrap();
-    assert!(
-        pdf.text
-            .contains(&format!("ok: saved PDF to {}/page-", dir.display())),
-        "{}",
-        pdf.text
-    );
+    let pdf_prefix = format!("ok: saved PDF to {}", dir.join("page-").display());
+    assert!(pdf.text.contains(&pdf_prefix), "{}", pdf.text);
     let _ = std::fs::remove_dir_all(&dir);
     env.close().await;
 }
@@ -97,7 +93,10 @@ async fn sandbox_lists_downloads() {
     assert_eq!(out.error, None, "{out:?}");
     let listed = out.value.unwrap();
     let path = listed[0].as_str().unwrap().to_string();
-    assert!(path.ends_with("/report.txt"), "{listed}");
+    assert!(
+        std::path::Path::new(&path).file_name() == Some("report.txt".as_ref()),
+        "{listed}"
+    );
     assert!(std::fs::read_to_string(&path).unwrap().contains("fixture"));
     let _ = std::fs::remove_dir_all(&dir);
     env.close().await;

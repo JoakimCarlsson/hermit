@@ -75,4 +75,7 @@ jobs:
       - run: cargo build --workspace --locked
       - if: runner.os == 'macOS'
         run: bash scripts/bundle-macos.sh build/debug "$(ls -d "$CEF_PATH"/*/cef_macos_* | tail -n1)"
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
+      - if: failure()
+        name: Show the helper's Chromium logs
+        run: find ~/.cache/scratch/hermit -name hermit-cef.log -exec sh -c 'echo "== $1"; tail -n 60 "$1"' _ {} \; || true

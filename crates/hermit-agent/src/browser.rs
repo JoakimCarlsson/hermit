@@ -107,7 +107,7 @@ impl Browser {
     /// Fails when the directory cannot be created or the browser refuses.
     pub async fn set_download_dir(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        let dir = std::fs::canonicalize(dir)?;
+        let dir = crate::downloads::canonical(dir)?;
         self.cdp
             .send(
                 None,

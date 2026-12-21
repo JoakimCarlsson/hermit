@@ -54,6 +54,31 @@ pub fn default_dir() -> PathBuf {
     home.join(".cache/hermit/downloads")
 }
 
+/// Returns the absolute form of `path` with symlinks resolved, in a form the
+/// browser accepts: on Windows without the `\\?\` prefix that
+/// [`std::fs::canonicalize`] adds.
+///
+/// # Errors
+/// Fails when `path` does not exist or cannot be resolved.
+pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(without_verbatim_prefix)
+}
+
+/// Drops the verbatim `\\?\` prefix of a drive path on Windows.
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// Returns `path` unchanged; only Windows has verbatim prefixes.
+#[cfg(not(windows))]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
 /// Reduces a suggested file name to a plain file name.
 fn clean_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");

@@ -378,7 +378,7 @@ impl Page {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&target, bytes)?;
-        Ok(std::fs::canonicalize(&target).unwrap_or(target))
+        Ok(crate::downloads::canonical(&target).unwrap_or(target))
     }
 }
 
