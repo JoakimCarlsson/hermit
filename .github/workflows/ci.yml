@@ -81,13 +81,14 @@ jobs:
         run: find ~/.cache/scratch/hermit -name hermit-cef.log -exec sh -c 'echo "== $1"; tail -n 60 "$1"' _ {} \; || true
       - if: failure() && runner.os == 'macOS'
         name: Show the app bundle and why its subprocesses did not start
+        shell: bash {0}
         run: |
           app=build/debug/hermit.app
-          gpu="$app/Contents/Frameworks/hermit Helper (GPU).app/Contents/MacOS/hermit Helper (GPU)"
-          echo "== GPU helper started by hand"
-          "$gpu" --type=gpu-process --enable-logging=stderr --v=1 & pid=$!; sleep 5; kill $pid 2>/dev/null; wait $pid; echo "exit $?"
           echo "== helper started by hand"
           mkdir -p ~/.cache/scratch/hermit/diag
-          "$app/Contents/MacOS/hermit" --profile ~/.cache/scratch/hermit/diag/p --cdp-port 0 & pid=$!; sleep 8; kill $pid 2>/dev/null; wait $pid; echo "exit $?"
-          tail -n 40 ~/.cache/scratch/hermit/diag/p/hermit-cef.log || true
-          /usr/bin/log show --last 30m --style compact --predicate 'process BEGINSWITH "hermit" OR eventMessage CONTAINS[c] "hermit Helper (GPU)"' | grep -iv tcc | tail -n 80 || true
+          "$app/Contents/MacOS/hermit" --profile ~/.cache/scratch/hermit/diag/p --cdp-port 0 & pid=$!; sleep 8; kill $pid; wait $pid; echo "exit $?"
+          tail -n 20 ~/.cache/scratch/hermit/diag/p/hermit-cef.log
+          for report in $(ls -t ~/Library/Logs/DiagnosticReports/*hermit* 2>/dev/null | head -n 2); do
+            echo "== $report"
+            head -c 12000 "$report"
+          done
