@@ -35,6 +35,59 @@ pub struct Event {
     pub session_id: Option<String>,
 }
 
+/// Where a [`Cdp`] handle sends its command frames: a websocket, or any other
+/// channel to a browser, such as an embedder's in-process DevTools message
+/// channel. Incoming frames reach the handle through its [`Inbound`].
+pub trait Transport: Send + Sync + 'static {
+    /// Sends one JSON command frame.
+    ///
+    /// # Errors
+    /// Returns why the frame could not be handed over; the command then fails
+    /// with [`Error::Closed`].
+    fn send(&self, frame: String) -> std::result::Result<(), String>;
+}
+
+/// The receiving end of a [`Cdp`] built over a custom [`Transport`]: the
+/// embedder feeds it every frame the browser produces.
+#[derive(Clone)]
+pub struct Inbound {
+    /// The connection the frames belong to; weak so the handle can go away.
+    inner: std::sync::Weak<Inner>,
+}
+
+impl Inbound {
+    /// Routes one incoming JSON frame, a command response or an event, to the
+    /// command waiting for it or to the event subscribers.
+    pub fn deliver(&self, frame: &str) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.dispatch(frame);
+        }
+    }
+
+    /// Declares the connection gone: pending and later commands fail with
+    /// [`Error::Closed`] carrying `reason`.
+    pub fn close(&self, reason: &str) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.fail_all(reason);
+        }
+    }
+}
+
+/// Sends frames to the writer task of a websocket.
+struct SocketTransport {
+    /// Outgoing frames, drained by the writer task.
+    outgoing: mpsc::UnboundedSender<Message>,
+}
+
+impl Transport for SocketTransport {
+    /// Queues the frame for the writer task.
+    fn send(&self, frame: String) -> std::result::Result<(), String> {
+        self.outgoing
+            .send(Message::text(frame))
+            .map_err(|_| "writer stopped".to_string())
+    }
+}
+
 /// Map from command id to the channel awaiting its response.
 type Pending = Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>;
 
@@ -44,8 +97,8 @@ struct Inner {
     next_id: AtomicU64,
     /// Commands awaiting a response.
     pending: Pending,
-    /// Outgoing frames, drained by the writer task.
-    outgoing: mpsc::UnboundedSender<Message>,
+    /// Where outgoing frames go.
+    transport: Box<dyn Transport>,
     /// Fan-out of events to subscribers.
     events: broadcast::Sender<Event>,
     /// Set once the connection is gone; commands sent afterwards fail at once.
@@ -179,14 +232,7 @@ impl Cdp {
         let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
         let (mut sink, mut stream) = ws.split();
         let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<Message>();
-        let (events, _) = broadcast::channel(4096);
-        let inner = Arc::new(Inner {
-            next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-            outgoing,
-            events,
-            closed: AtomicBool::new(false),
-        });
+        let inner = Inner::new(Box::new(SocketTransport { outgoing }));
         tokio::spawn(async move {
             while let Some(message) = outgoing_rx.recv().await {
                 if sink.send(message).await.is_err() {
@@ -210,6 +256,16 @@ impl Cdp {
             }
         });
         Ok(Cdp { inner })
+    }
+
+    /// Builds a connection over a custom [`Transport`]; the embedder feeds the
+    /// frames the browser produces to the returned [`Inbound`].
+    pub fn with_transport(transport: impl Transport) -> (Cdp, Inbound) {
+        let inner = Inner::new(Box::new(transport));
+        let inbound = Inbound {
+            inner: Arc::downgrade(&inner),
+        };
+        (Cdp { inner }, inbound)
     }
 
     /// Subscribes to every event of every session.
@@ -239,9 +295,9 @@ impl Cdp {
             params: &params,
             session_id: session,
         })?;
-        if self.inner.outgoing.send(Message::text(frame)).is_err() {
+        if let Err(reason) = self.inner.transport.send(frame) {
             self.forget(id);
-            return Err(Error::Closed("writer stopped".into()));
+            return Err(Error::Closed(reason));
         }
         match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
             Ok(Ok(result)) => result,
@@ -260,6 +316,18 @@ impl Cdp {
 }
 
 impl Inner {
+    /// A connection state sending through `transport`.
+    fn new(transport: Box<dyn Transport>) -> Arc<Inner> {
+        let (events, _) = broadcast::channel(4096);
+        Arc::new(Inner {
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            transport,
+            events,
+            closed: AtomicBool::new(false),
+        })
+    }
+
     /// Routes one incoming text frame to a waiting command or to subscribers.
     fn dispatch(&self, text: &str) {
         let Ok(mut value) = serde_json::from_str::<Value>(text) else {

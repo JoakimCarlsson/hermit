@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Netlog</title>
+<p>Logs and fetches.</p>
+<script>
+  console.log("hello console", 7);
+  console.error("broken thing");
+  fetch("/basic.html?probe=1").then((response) => response.text());
+</script>

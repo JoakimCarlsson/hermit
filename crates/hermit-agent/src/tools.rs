@@ -10,12 +10,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::actions::{ScrollOptions, WaitOptions};
+use crate::actions::{ScrollOptions, Spot, TypeOptions, WaitOptions};
+use crate::answer::Caller;
 use crate::browser::Browser;
 use crate::content::{GrepOver, ReadFormat};
 use crate::definitions::{self, Profile};
@@ -23,16 +23,15 @@ use crate::diff::DiffMode;
 use crate::downloads;
 use crate::error::{Error, Result};
 use crate::handoff::HandoffOptions;
+use crate::host::{HostFeed, PageHost};
 use crate::output::{INLINE_LIMIT, OutputStore, READ_INLINE, SNAPSHOT_INLINE};
 use crate::page::LOADING_NOTE;
 use crate::page::Page;
-use crate::record::{REDACTED, Recorder, Step, redact_args};
-use crate::sandbox::{self, RunOptions};
+use crate::record::Recorder;
+use crate::refs::{de_ref, de_text, ref_text, text_of};
+use crate::sandbox::{self, Recipes};
 use crate::settle::SettleKind;
 use crate::snapshot::SnapshotOptions;
-
-/// Longest script budget a caller may request, in milliseconds.
-const MAX_RUN_MS: u64 = 600_000;
 
 /// Definition of one tool for a tool-listing transport.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +68,12 @@ pub struct ToolOptions {
     /// and screenshots, see [`crate::record`]); nothing is recorded when
     /// `None`.
     pub record_dir: Option<PathBuf>,
+    /// Directory receiving the recordings the `record` tool makes, one
+    /// folder per recording; `~/.cache/hermit/recordings` when `None`.
+    pub recordings_dir: Option<PathBuf>,
+    /// Directory of the saved scripts of the `run` tool (one `.json` file per
+    /// recipe); kept in memory only when `None`.
+    pub recipes_dir: Option<PathBuf>,
 }
 
 /// The agent's tools bound to one browser.
@@ -80,6 +85,8 @@ pub struct ToolSet {
     store: Arc<OutputStore>,
     /// Writes the session recording, when one was asked for.
     recorder: Option<Arc<Recorder>>,
+    /// The saved scripts of the `run` tool.
+    recipes: Arc<Recipes>,
 }
 
 /// Estimates tokens as UTF-8 bytes divided by 3, rounded up.
@@ -103,10 +110,35 @@ pub fn with_footer(body: &str) -> (String, usize) {
 }
 
 /// Tools whose result text derives from the page and is fenced.
-const PAGE_TOOLS: [&str; 20] = [
-    "snapshot", "navigate", "click", "hover", "type", "fill", "select", "press", "scroll",
-    "wait_for", "tab_open", "tab_list", "grep", "read", "evaluate", "check", "drag", "upload",
-    "run", "handoff",
+pub(crate) const PAGE_TOOLS: &[&str] = &[
+    "snapshot",
+    "navigate",
+    "click",
+    "hover",
+    "type",
+    "fill",
+    "select",
+    "press",
+    "scroll",
+    "wait_for",
+    "tab_open",
+    "tab_list",
+    "grep",
+    "read",
+    "evaluate",
+    "check",
+    "drag",
+    "upload",
+    "run",
+    "handoff",
+    "console",
+    "network",
+    "cdp",
+    "back",
+    "forward",
+    "reload",
+    "fill_form",
+    "bounding_box",
 ];
 
 /// Returns `scheme://host[:port]` of a URL, or `scheme:` for URLs without an
@@ -150,7 +182,8 @@ fn default_true() -> bool {
 /// Arguments every page tool accepts.
 #[derive(Deserialize, Default)]
 struct Common {
-    /// Tab id, the active tab when absent.
+    /// Tab id, the active tab when absent; a string or an integer.
+    #[serde(default, deserialize_with = "de_text")]
     tab: Option<String>,
     /// How much of the page change the response carries.
     #[serde(default)]
@@ -166,6 +199,7 @@ struct SnapshotArgs {
     /// Depth limit.
     max_depth: Option<usize>,
     /// Tab id.
+    #[serde(default, deserialize_with = "de_text")]
     tab: Option<String>,
 }
 
@@ -179,25 +213,21 @@ struct NavigateArgs {
     common: Common,
 }
 
-/// Arguments of `click` and `hover`.
-#[derive(Deserialize)]
-struct RefArgs {
-    /// Element ref.
-    #[serde(rename = "ref")]
-    reference: String,
-    /// Tab and diff mode.
-    #[serde(flatten)]
-    common: Common,
-}
-
 /// Arguments of `type`.
 #[derive(Deserialize)]
 struct TypeArgs {
     /// Element ref, the focused element when absent.
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
     reference: Option<String>,
+    /// CSS selector of the element.
+    selector: Option<String>,
     /// Text to type.
     text: String,
+    /// Press Enter afterwards.
+    #[serde(default)]
+    submit: bool,
+    /// Milliseconds between keys, 0 to 1000.
+    delay_ms: Option<f64>,
     /// Tab and diff mode.
     #[serde(flatten)]
     common: Common,
@@ -207,8 +237,10 @@ struct TypeArgs {
 #[derive(Deserialize)]
 struct ValueArgs {
     /// Element ref.
-    #[serde(rename = "ref")]
-    reference: String,
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
+    reference: Option<String>,
+    /// CSS selector of the element.
+    selector: Option<String>,
     /// Text (fill) or option value/label (select).
     #[serde(alias = "text")]
     value: String,
@@ -226,8 +258,10 @@ struct PressArgs {
     #[serde(default)]
     modifiers: Vec<String>,
     /// Element to focus first.
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
     reference: Option<String>,
+    /// CSS selector of the element to focus first.
+    selector: Option<String>,
     /// Tab and diff mode.
     #[serde(flatten)]
     common: Common,
@@ -236,9 +270,11 @@ struct PressArgs {
 /// Arguments of `scroll`.
 #[derive(Deserialize)]
 struct ScrollArgs {
-    /// Element to scroll into view.
-    #[serde(rename = "ref")]
+    /// Element to scroll into view or to scroll.
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
     reference: Option<String>,
+    /// CSS selector of that element.
+    selector: Option<String>,
     /// Direction.
     direction: Option<String>,
     /// Pixels.
@@ -258,7 +294,7 @@ struct HandoffArgs {
     /// CSS selector that ends the hand-off when it appears.
     selector: Option<String>,
     /// Ref that ends the hand-off when its node exists.
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
     reference: Option<String>,
     /// The condition ends the hand-off when it stops holding.
     #[serde(default)]
@@ -278,12 +314,13 @@ struct WaitArgs {
     /// CSS selector to wait for.
     selector: Option<String>,
     /// Ref to wait for.
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
     reference: Option<String>,
     /// Wait for disappearance.
     #[serde(default)]
     gone: bool,
     /// Timeout in milliseconds.
+    #[serde(alias = "timeout")]
     timeout_ms: Option<u64>,
     /// Tab and diff mode.
     #[serde(flatten)]
@@ -293,13 +330,23 @@ struct WaitArgs {
 /// Arguments of `click`.
 #[derive(Deserialize)]
 struct ClickArgs {
-    /// Element ref.
-    #[serde(rename = "ref")]
-    reference: Option<String>,
-    /// Viewport x, with `y`, instead of a ref.
-    x: Option<f64>,
-    /// Viewport y.
-    y: Option<f64>,
+    /// Element ref or selector, or the viewport point.
+    #[serde(flatten)]
+    spot: Spot,
+    /// Glide the pointer, scroll smoothly and linger like a person.
+    #[serde(default)]
+    human: bool,
+    /// Tab and diff mode.
+    #[serde(flatten)]
+    common: Common,
+}
+
+/// Arguments of `hover`.
+#[derive(Deserialize)]
+struct HoverArgs {
+    /// Element ref or selector, or the viewport point.
+    #[serde(flatten)]
+    spot: Spot,
     /// Tab and diff mode.
     #[serde(flatten)]
     common: Common,
@@ -309,8 +356,10 @@ struct ClickArgs {
 #[derive(Deserialize)]
 struct CheckArgs {
     /// Element ref.
-    #[serde(rename = "ref")]
-    reference: String,
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
+    reference: Option<String>,
+    /// CSS selector of the element.
+    selector: Option<String>,
     /// Wanted state (default true).
     #[serde(default = "default_true")]
     checked: bool,
@@ -319,13 +368,32 @@ struct CheckArgs {
     common: Common,
 }
 
+/// Reads one end of a drag: a ref as text or integer (the older form) or an
+/// object with `ref` or `selector`, or `x` and `y`.
+///
+/// # Errors
+/// Fails when the value is none of those.
+fn de_end<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Spot, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Object(_) => serde_json::from_value(value).map_err(serde::de::Error::custom),
+        other => ref_text(&other)
+            .map(|r| Spot::element(&r))
+            .ok_or_else(|| serde::de::Error::custom("a drag end is a ref or an object")),
+    }
+}
+
 /// Arguments of `drag`.
 #[derive(Deserialize)]
 struct DragArgs {
-    /// Source element ref.
-    from: String,
-    /// Target element ref.
-    to: String,
+    /// Where the drag starts.
+    #[serde(deserialize_with = "de_end")]
+    from: Spot,
+    /// Where the drag ends.
+    #[serde(deserialize_with = "de_end")]
+    to: Spot,
     /// Tab and diff mode.
     #[serde(flatten)]
     common: Common,
@@ -335,8 +403,10 @@ struct DragArgs {
 #[derive(Deserialize)]
 struct UploadArgs {
     /// File input ref.
-    #[serde(rename = "ref")]
-    reference: String,
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
+    reference: Option<String>,
+    /// CSS selector of the file input.
+    selector: Option<String>,
     /// Files to put into the input.
     paths: Vec<String>,
     /// Tab and diff mode.
@@ -350,6 +420,7 @@ struct PdfArgs {
     /// Output path, a file in the download directory when absent.
     path: Option<String>,
     /// Tab id.
+    #[serde(default, deserialize_with = "de_text")]
     tab: Option<String>,
 }
 
@@ -363,6 +434,7 @@ struct GrepArgs {
     /// Most matches returned.
     limit: Option<usize>,
     /// Tab id.
+    #[serde(default, deserialize_with = "de_text")]
     tab: Option<String>,
 }
 
@@ -376,6 +448,7 @@ struct ReadContentArgs {
     /// Cut the content after this many characters.
     max_chars: Option<usize>,
     /// Tab id.
+    #[serde(default, deserialize_with = "de_text")]
     tab: Option<String>,
 }
 
@@ -383,8 +456,10 @@ struct ReadContentArgs {
 #[derive(Deserialize)]
 struct EvaluateArgs {
     /// JavaScript expression.
+    #[serde(alias = "expression")]
     js: String,
     /// Tab id.
+    #[serde(default, deserialize_with = "de_text")]
     tab: Option<String>,
 }
 
@@ -401,8 +476,9 @@ struct TabOpenArgs {
 /// Arguments of `tab_close`.
 #[derive(Deserialize)]
 struct TabCloseArgs {
-    /// Tab id.
-    id: String,
+    /// Tab id, a string or an integer.
+    #[serde(default, deserialize_with = "de_text")]
+    id: Option<String>,
 }
 
 /// Arguments of `tab_list`.
@@ -416,8 +492,17 @@ struct TabListArgs {
 /// Arguments of `tab_adopt`.
 #[derive(Deserialize)]
 struct TabAdoptArgs {
-    /// Tab id, exact or a unique prefix.
-    id: String,
+    /// Tab id, exact or a unique prefix; a string or an integer.
+    #[serde(default, deserialize_with = "de_text")]
+    id: Option<String>,
+}
+
+/// A required argument that was left out.
+///
+/// # Errors
+/// Returns [`Error::InvalidArgument`] naming the missing field.
+fn need(value: Option<String>, name: &str) -> Result<String> {
+    value.ok_or_else(|| Error::InvalidArgument(format!("missing field `{name}`")))
 }
 
 /// Arguments of `screenshot`.
@@ -426,20 +511,47 @@ struct ScreenshotArgs {
     /// Capture beyond the viewport.
     #[serde(default)]
     full_page: bool,
+    /// Element ref to capture.
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
+    reference: Option<String>,
+    /// CSS selector of the element to capture.
+    selector: Option<String>,
     /// Tab id.
+    #[serde(default, deserialize_with = "de_text")]
     tab: Option<String>,
 }
 
 /// Arguments of `run`.
-#[derive(Deserialize)]
-struct RunArgs {
+#[derive(Deserialize, Default)]
+pub(crate) struct RunArgs {
     /// Script body.
-    script: String,
+    pub(crate) script: Option<String>,
+    /// Name of a saved recipe to run instead of a script.
+    pub(crate) recipe: Option<String>,
+    /// Name to save the script under as a recipe.
+    pub(crate) save: Option<String>,
+    /// Whether to list the saved recipes instead of running anything.
+    #[serde(default)]
+    pub(crate) list: bool,
+    /// Address relative addresses of the script are taken from.
+    pub(crate) base_url: Option<String>,
+    /// Whether clicks are made the way a person makes them.
+    pub(crate) human: Option<bool>,
+    /// How many pages of new contexts may be open at once.
+    pub(crate) limit: Option<i64>,
     /// Wall-clock budget in milliseconds.
-    timeout_ms: Option<u64>,
+    pub(crate) timeout_ms: Option<f64>,
+    /// Whether to record the steps of the run.
+    pub(crate) record: Option<bool>,
+    /// Tab id `page` stands for; the active tab when absent.
+    #[serde(default, deserialize_with = "de_text")]
+    pub(crate) tab: Option<String>,
     /// How much of the final page change the response carries.
     #[serde(default)]
-    diff: DiffMode,
+    pub(crate) diff: DiffMode,
+    /// `json` for the script API's JSON answer, `text` for the native one;
+    /// chosen by what the call and the script use when absent.
+    pub(crate) format: Option<String>,
 }
 
 /// Arguments of `read_output`.
@@ -488,6 +600,9 @@ impl ToolSet {
 
     /// Wraps an already connected browser.
     pub fn from_browser(browser: Browser, options: ToolOptions) -> ToolSet {
+        if let Some(dir) = options.recordings_dir {
+            browser.shared().recordings.set_root(dir);
+        }
         let store = match options.output_dir {
             Some(dir) => OutputStore::with_dir(dir),
             None => OutputStore::new(),
@@ -496,12 +611,35 @@ impl ToolSet {
             browser,
             store: Arc::new(store),
             recorder: options.record_dir.map(|dir| Arc::new(Recorder::new(dir))),
+            recipes: Arc::new(Recipes::new(options.recipes_dir)),
         }
+    }
+
+    /// The tools of the pages of `host`, driven in-process with no debugging
+    /// port. The returned feed is how the host reports what its pages emit.
+    pub fn hosted(host: Arc<dyn PageHost>, options: ToolOptions) -> (ToolSet, HostFeed) {
+        let (browser, feed) = Browser::hosted(host);
+        (Self::from_browser(browser, options), feed)
+    }
+
+    /// The store of oversized outputs.
+    pub(crate) fn store(&self) -> &Arc<OutputStore> {
+        &self.store
+    }
+
+    /// The saved scripts of the `run` tool.
+    pub(crate) fn recipes(&self) -> &Recipes {
+        &self.recipes
     }
 
     /// The underlying browser.
     pub fn browser(&self) -> &Browser {
         &self.browser
+    }
+
+    /// Writes the always-on session recording, when one was asked for.
+    pub(crate) fn recorder(&self) -> Option<&Arc<Recorder>> {
+        self.recorder.as_ref()
     }
 
     /// The definitions of every tool (see [`Profile::Full`]).
@@ -525,91 +663,16 @@ impl ToolSet {
     /// Returns [`Error::InvalidArgument`] for unknown tools or malformed
     /// arguments and the action's own error otherwise.
     pub async fn call(&self, name: &str, args: Value) -> Result<ToolResponse> {
-        let Some(recorder) = &self.recorder else {
-            return self.dispatch(name, args).await;
-        };
-        let args = if args.is_null() { json!({}) } else { args };
-        let tab = args.get("tab").and_then(Value::as_str).map(str::to_string);
-        let secret = self.types_secret(name, &args, tab.as_deref()).await;
-        let started = SystemTime::now();
-        let timer = Instant::now();
-        let result = self.dispatch(name, args.clone()).await;
-        let ms = u64::try_from(timer.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (ok, mut text) = match &result {
-            Ok(response) => (true, response.text.clone()),
-            Err(error) => (false, error.to_string()),
-        };
-        if secret {
-            for key in ["text", "value"] {
-                if let Some(typed) = args
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.is_empty())
-                {
-                    text = text.replace(typed, REDACTED);
-                }
-            }
-        }
-        let image = result.as_ref().ok().and_then(|r| r.image.clone());
-        let (url, title, png) = self.observe(name, tab.as_deref(), image).await;
-        let step = Step {
-            tool: name,
-            args: redact_args(&args, secret),
-            started,
-            ms,
-            ok,
-            result: &text,
-            url,
-            title,
-            png,
-        };
-        if let Err(error) = recorder.write(step) {
-            eprintln!("hermit-agent: cannot record {name}: {error}");
-        }
-        result
+        self.call_as(&Caller::default(), name, args).await
     }
 
-    /// Whether `name` types or fills into a credential field, judged before
-    /// the call changes the page.
-    async fn types_secret(&self, name: &str, args: &Value, tab: Option<&str>) -> bool {
-        if name != "type" && name != "fill" {
-            return false;
-        }
-        let reference = args.get("ref").and_then(Value::as_str);
-        match self.browser.page(tab).await {
-            Ok(page) => page.is_secret_field(reference).await,
-            Err(_) => true,
-        }
-    }
-
-    /// The URL, title and screenshot of the acting tab after a call; nothing
-    /// for tools that do not act on a page. A `screenshot` call's own image
-    /// is reused.
-    async fn observe(
-        &self,
-        name: &str,
-        tab: Option<&str>,
-        image: Option<Vec<u8>>,
-    ) -> (Option<String>, Option<String>, Option<Vec<u8>>) {
-        let acts = PAGE_TOOLS.contains(&name) && name != "tab_list";
-        if !acts && name != "screenshot" {
-            return (None, None, None);
-        }
-        let Ok(page) = self.browser.page(tab).await else {
-            return (None, None, None);
-        };
-        let url = page.url().await.ok();
-        let title = page
-            .eval("document.title")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string));
-        let png = match image {
-            Some(png) => Some(png),
-            None if acts => page.screenshot(false).await.ok(),
-            None => None,
-        };
-        (url, title, png)
+    /// Calls a tool on behalf of the agent session `caller`, which keeps its
+    /// own recording and is told apart from other sessions of the connection.
+    ///
+    /// # Errors
+    /// As [`ToolSet::call`].
+    pub async fn call_as(&self, caller: &Caller, name: &str, args: Value) -> Result<ToolResponse> {
+        Box::pin(self.call_kept(caller, name, args)).await.0
     }
 
     /// Runs one tool; [`ToolSet::call`] wraps it with the recording.
@@ -617,9 +680,17 @@ impl ToolSet {
     /// # Errors
     /// Returns [`Error::InvalidArgument`] for unknown tools or malformed
     /// arguments and the action's own error otherwise.
-    async fn dispatch(&self, name: &str, args: Value) -> Result<ToolResponse> {
+    pub(crate) async fn dispatch(
+        &self,
+        caller: &Caller,
+        name: &str,
+        args: Value,
+    ) -> Result<ToolResponse> {
         let args = if args.is_null() { json!({}) } else { args };
-        let tab = args.get("tab").and_then(Value::as_str).map(str::to_string);
+        let tab = args.get("tab").and_then(text_of);
+        if PAGE_TOOLS.contains(&name) && !matches!(name, "tab_list" | "tab_open") {
+            crate::network::tool_started(self, tab.as_deref()).await;
+        }
         let mut image = None;
         let body = match name {
             "snapshot" => {
@@ -654,58 +725,68 @@ impl ToolSet {
             "click" => {
                 let a: ClickArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                let outcome = match (a.reference, a.x, a.y) {
-                    (Some(r), _, _) => page.click(&r).await?,
-                    (None, Some(x), Some(y)) => page.click_at(x, y).await?,
-                    _ => {
-                        return Err(Error::InvalidArgument(
-                            "click needs ref, or both x and y".into(),
-                        ));
-                    }
-                };
-                outcome.render_capped(&self.store)
+                page.click_spot(&a.spot, a.human)
+                    .await?
+                    .render_capped(&self.store)
             }
             "hover" => {
-                let a: RefArgs = parse(args)?;
+                let a: HoverArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.hover(&a.reference).await?.render_capped(&self.store)
+                page.hover_spot(&a.spot).await?.render_capped(&self.store)
             }
             "type" => {
                 let a: TypeArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.type_text(a.reference.as_deref(), &a.text)
-                    .await?
-                    .render_capped(&self.store)
+                let options = TypeOptions {
+                    submit: a.submit,
+                    delay_ms: a.delay_ms.map_or(0, |ms| ms.clamp(0.0, 1000.0) as u64),
+                };
+                page.type_into(
+                    a.reference.as_deref(),
+                    a.selector.as_deref(),
+                    &a.text,
+                    options,
+                )
+                .await?
+                .render_capped(&self.store)
             }
             "fill" => {
                 let a: ValueArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.fill(&a.reference, &a.value)
+                page.fill_in(a.reference.as_deref(), a.selector.as_deref(), &a.value)
                     .await?
                     .render_capped(&self.store)
             }
             "select" => {
                 let a: ValueArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.select(&a.reference, &a.value)
+                page.select_in(a.reference.as_deref(), a.selector.as_deref(), &a.value)
                     .await?
                     .render_capped(&self.store)
             }
             "press" => {
                 let a: PressArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.press(&a.key, &a.modifiers, a.reference.as_deref())
-                    .await?
-                    .render_capped(&self.store)
+                page.press_in(
+                    &a.key,
+                    &a.modifiers,
+                    a.reference.as_deref(),
+                    a.selector.as_deref(),
+                )
+                .await?
+                .render_capped(&self.store)
             }
             "scroll" => {
                 let a: ScrollArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.scroll(&ScrollOptions {
-                    reference: a.reference,
-                    direction: a.direction,
-                    amount: a.amount,
-                })
+                page.scroll_in(
+                    &ScrollOptions {
+                        reference: a.reference,
+                        direction: a.direction,
+                        amount: a.amount,
+                    },
+                    a.selector.as_deref(),
+                )
                 .await?
                 .render_capped(&self.store)
             }
@@ -754,8 +835,9 @@ impl ToolSet {
             }
             "tab_close" => {
                 let a: TabCloseArgs = parse(args)?;
-                self.browser.close(&a.id).await?;
-                format!("ok: closed {}", a.id)
+                let id = need(a.id, "id")?;
+                self.browser.close(&id).await?;
+                format!("ok: closed {id}")
             }
             "tab_list" => {
                 let a: TabListArgs = parse(args)?;
@@ -789,7 +871,8 @@ impl ToolSet {
             }
             "tab_adopt" => {
                 let a: TabAdoptArgs = parse(args)?;
-                let page = self.browser.adopt(&a.id).await?;
+                let id = need(a.id, "id")?;
+                let page = self.browser.adopt(&id).await?;
                 format!("ok: adopted {}, now active", page.id())
             }
             "grep" => {
@@ -821,19 +904,21 @@ impl ToolSet {
             "check" => {
                 let a: CheckArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.check(&a.reference, a.checked)
+                page.check_in(a.reference.as_deref(), a.selector.as_deref(), a.checked)
                     .await?
                     .render_capped(&self.store)
             }
             "drag" => {
                 let a: DragArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.drag(&a.from, &a.to).await?.render_capped(&self.store)
+                page.drag_spots(&a.from, &a.to)
+                    .await?
+                    .render_capped(&self.store)
             }
             "upload" => {
                 let a: UploadArgs = parse(args)?;
                 let page = self.page_for(&a.common).await?;
-                page.upload(&a.reference, &a.paths)
+                page.upload_in(a.reference.as_deref(), a.selector.as_deref(), &a.paths)
                     .await?
                     .render_capped(&self.store)
             }
@@ -848,23 +933,20 @@ impl ToolSet {
             "screenshot" => {
                 let a: ScreenshotArgs = parse(args)?;
                 let page = self.browser.page(a.tab.as_deref()).await?;
-                let png = page.screenshot(a.full_page).await?;
-                let text = format!("screenshot: png, {} bytes", png.len());
+                let (png, said) = page
+                    .shot(a.full_page, a.reference.as_deref(), a.selector.as_deref())
+                    .await?;
+                let text = format!("screenshot: png, {} bytes{said}", png.len());
                 image = Some(png);
                 text
             }
             "run" => {
                 let a: RunArgs = parse(args)?;
-                let mut opts = RunOptions {
-                    diff: a.diff,
-                    ..RunOptions::default()
-                };
-                if let Some(ms) = a.timeout_ms {
-                    opts.budget = Duration::from_millis(ms.min(MAX_RUN_MS));
+                let called = sandbox::call(self, caller, &a).await?;
+                if called.json && !called.ok {
+                    return Err(Error::Script(called.text));
                 }
-                sandbox::run(&self.browser, &a.script, opts)
-                    .await?
-                    .render_capped(&self.store)
+                called.text
             }
             "read_output" => {
                 let a: ReadArgs = parse(args)?;
@@ -880,9 +962,16 @@ impl ToolSet {
                 }
                 return Ok(Self::respond(fence(&text, "stored"), None));
             }
-            other => {
-                return Err(Error::InvalidArgument(format!("unknown tool {other:?}")));
-            }
+            other => match crate::ext::call(self, caller, other, &args).await {
+                Some(done) => {
+                    let done = done?;
+                    image = done.image;
+                    done.text
+                }
+                None => {
+                    return Err(Error::InvalidArgument(format!("unknown tool {other:?}")));
+                }
+            },
         };
         let origin = if PAGE_TOOLS.contains(&name) {
             Some(self.origin(tab.as_deref()).await)

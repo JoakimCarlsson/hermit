@@ -1,6 +1,14 @@
 //! The `run` sandbox: an async JavaScript script executed in QuickJS with
 //! `page` and `browser` handles whose methods map to the page actions.
 //!
+//! The one script API serves both callers: the native calls (`navigate`,
+//! `click`, `find`, ...) and the aliases and additions of the browser
+//! helper's scripts (`goto`, `check(name, ok, detail)`, `parallel`,
+//! `browser.newContext`, `waitForResponse`, ...). When the run has a tool set
+//! (see [`ScriptOptions`]) every action is a step run through
+//! [`ToolSet::call_as`](crate::ToolSet::call_as) for the script's caller, so
+//! recordings and origin restrictions see it.
+//!
 //! The budget is a quiet-time limit: the script is stopped once it has gone
 //! that long without starting or finishing a browser call (an interrupt
 //! handler stops busy loops, a watcher stops never-resolving awaits), and
@@ -9,7 +17,14 @@
 //! each action, not diffs; [`run`] attaches a single final diff of the active
 //! page versus before the script.
 
-use std::sync::{Arc, Mutex};
+mod call;
+mod contexts;
+mod recipes;
+mod report;
+mod script;
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rquickjs::prelude::Async;
@@ -25,6 +40,13 @@ use crate::error::{Error, Result};
 use crate::output::OutputStore;
 use crate::page::{Dialog, Mark, Outcome};
 use crate::snapshot::SnapshotOptions;
+
+pub(crate) use call::call;
+pub use contexts::{Viewport, Wanted, device_preset, resolve_wanted};
+pub use recipes::{Recipe, Recipes, Settings, recipe_name};
+pub use report::{Check, Report, shape_answer};
+pub use script::{DEFAULT_LIMIT, MOST_LIMIT, ScriptOptions, resolve_url};
+use script::{Env, Script, State};
 
 /// Heap limit of the sandbox runtime in bytes (64 MiB).
 pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
@@ -42,77 +64,14 @@ const STACK_LIMIT: usize = 512 * 1024;
 /// Longest single `sleep` in milliseconds; longer requests are cut to it.
 const MAX_SLEEP_MS: f64 = 10_000.0;
 
-/// Script defining `page`, `browser`, `log`, `sleep` and `setTimeout` on top of the native bridge.
-const PRELUDE: &str = r#"
-(() => {
-  const call = globalThis.__call;
-  const emit = globalThis.__log;
-  delete globalThis.__call;
-  delete globalThis.__log;
-  const nap = globalThis.__sleep;
-  delete globalThis.__sleep;
-  const sleep = (ms) => nap(Math.max(0, Number(ms) || 0));
-  const timers = new Set();
-  let nextTimer = 0;
-  globalThis.sleep = sleep;
-  globalThis.setTimeout = (fn, ms, ...args) => {
-    const id = ++nextTimer;
-    timers.add(id);
-    sleep(ms).then(() => { if (timers.delete(id)) fn(...args); });
-    return id;
-  };
-  globalThis.clearTimeout = (id) => { timers.delete(id); };
-  const invoke = async (name, args) => {
-    const r = JSON.parse(await call(name, JSON.stringify(args === undefined ? null : args, (k, v) => v instanceof RegExp ? { $regexp: String(v) } : v)));
-    if (r.error !== undefined) throw new Error(r.error);
-    return r.ok;
-  };
-  const rx = (p) => p instanceof RegExp ? `(?${p.flags.includes('s') ? 's' : ''}${p.flags.includes('m') ? 'm' : ''}${p.flags.includes('i') ? 'i' : '-i'})${p.source}` : p;
-  const opts = (v, key) => (v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof RegExp)) ? v : (v === undefined ? {} : { [key]: v });
-  const handle = (tab) => {
-    const h = {
-      navigate: (url) => invoke('navigate', { tab, url }),
-      click: (ref) => invoke('click', (ref !== null && typeof ref === 'object') ? Object.assign({ tab }, ref) : { tab, ref }),
-      hover: (ref) => invoke('hover', { tab, ref }),
-      type: (ref, text) => invoke('type', { tab, ref, text }),
-      fill: (ref, text) => invoke('fill', { tab, ref, text }),
-      select: (ref, value) => invoke('select_option', { tab, ref, value }),
-      press: (key, o) => invoke('press', Object.assign({ tab, key }, Array.isArray(o) ? { modifiers: o } : (o || {}))),
-      scroll: (o) => invoke('scroll', Object.assign({ tab }, opts(o, 'direction'))),
-      waitFor: (o) => invoke('wait_for', Object.assign({ tab }, opts(o, 'text'))),
-      snapshot: (o) => invoke('snapshot', Object.assign({ tab }, o || {})),
-      find: (o) => invoke('find', Object.assign({ tab }, o || {})),
-      url: () => invoke('url', { tab }),
-      text: () => invoke('text', { tab }),
-      evaluate: (js) => invoke('evaluate', { tab, js }),
-      check: (ref, checked) => invoke('check', { tab, ref, checked: checked === undefined ? true : checked }),
-      drag: (from, to) => invoke('drag', { tab, from, to }),
-      upload: (ref, paths) => invoke('upload', { tab, ref, paths: Array.isArray(paths) ? paths : [paths] }),
-      pdf: (path) => invoke('pdf', { tab, path }),
-      grep: (pattern, o) => invoke('grep', Object.assign({ tab, pattern: rx(pattern) }, typeof o === 'string' ? { over: o } : (o || {}))),
-      read: (o) => invoke('read', Object.assign({ tab }, typeof o === 'string' ? { format: o } : (o || {}))),
-      downloads: () => invoke('downloads', { tab }),
-    };
-    h.wait_for = h.waitFor;
-    h.wait = sleep;
-    return h;
-  };
-  globalThis.page = handle(null);
-  globalThis.browser = {
-    tabs: (all) => invoke('tabs', { all: all === true }),
-    adopt: (id) => invoke('adopt', { id }),
-    open: (url) => invoke('open', { url }),
-    close: (id) => invoke('close', { id }),
-    select: (id) => invoke('select', { id }),
-    page: (id) => handle(id),
-  };
-  const fmt = (a) => a.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(' ');
-  globalThis.log = (...a) => emit(fmt(a));
-  globalThis.console = { log: globalThis.log, info: globalThis.log, warn: globalThis.log, error: globalThis.log };
-})();
-"#;
+/// The most lines a script may log.
+const MOST_LOGS: usize = 200;
 
-/// Limits of one script run.
+/// Script defining `page`, `browser`, `log`, `sleep`, `check`, `parallel` and
+/// `setTimeout` on top of the native bridge.
+const PRELUDE: &str = include_str!("prelude.js");
+
+/// Limits and wiring of one script run.
 #[derive(Clone, Debug)]
 pub struct RunOptions {
     /// How long the script may go without starting or finishing a browser
@@ -122,6 +81,9 @@ pub struct RunOptions {
     pub memory_limit: usize,
     /// How much of the final page change the response carries.
     pub diff: DiffMode,
+    /// The tool set steps run through, the caller, the base tab and the
+    /// script API's settings.
+    pub script: ScriptOptions,
 }
 
 impl Default for RunOptions {
@@ -131,6 +93,7 @@ impl Default for RunOptions {
             budget: DEFAULT_BUDGET,
             memory_limit: MEMORY_LIMIT,
             diff: DiffMode::Full,
+            script: ScriptOptions::default(),
         }
     }
 }
@@ -147,7 +110,10 @@ pub struct RunOutcome {
     /// Final diff of the active page versus before the script.
     pub outcome: Option<Outcome>,
     /// Milliseconds the script took.
+    /// Milliseconds the script took.
     pub elapsed_ms: u64,
+    /// The checks, steps and recipe of the run, for the JSON answer.
+    pub report: Report,
 }
 
 impl RunOutcome {
@@ -267,11 +233,68 @@ fn summary(o: &Outcome) -> Value {
     json!({"message": o.message})
 }
 
-/// Executes one bridge call from the script.
+/// Executes one bridge call from the script: through the tool set when the
+/// run has one and the call is a step, by the context and script-API
+/// handlers, or directly on the pages.
 ///
 /// # Errors
 /// Propagates action errors, which reach the script as exceptions.
-async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> {
+async fn dispatch(env: &Env, name: &str, args: &Value) -> Result<Value> {
+    let script = &env.script;
+    let contextual = matches!(
+        name,
+        "context" | "new_page" | "close_page" | "close_context"
+    );
+    if !contextual && !matches!(name, "tabs" | "adopt" | "open" | "close" | "select") {
+        script.steps.fetch_add(1, Ordering::SeqCst);
+    }
+    let index = args
+        .get("context")
+        .and_then(Value::as_u64)
+        .map_or(0, |n| n as usize);
+    match name {
+        "context" => {
+            return contexts::new_context(env, args.get("options").unwrap_or(&Value::Null));
+        }
+        "new_page" => return contexts::new_page(env, index, opt_str(args, "tab")).await,
+        "close_page" => {
+            contexts::close_page(env, index, opt_str(args, "page").unwrap_or("")).await;
+            return Ok(Value::Null);
+        }
+        "close_context" => {
+            contexts::close_context(env, index).await;
+            return Ok(Value::Null);
+        }
+        _ => {}
+    }
+    if let Some(done) = script::extra(env, name, args).await {
+        return done;
+    }
+    if let Some(call) = script::step_call(&script.options, name, args) {
+        let (tool, arguments) = call?;
+        if script.options.tools.is_some() {
+            let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+            return script::step(env, tool, arguments, raw).await;
+        }
+        if arguments.get("selector").is_some() {
+            return Err(Error::InvalidArgument(
+                "a selector needs the tool set of a session; use a ref".into(),
+            ));
+        }
+    }
+    direct(&env.browser, &script.options, name, args).await
+}
+
+/// Executes one bridge call directly on the pages, without the tool set.
+///
+/// # Errors
+/// Propagates action errors, which reach the script as exceptions.
+async fn direct(
+    browser: &Browser,
+    options: &ScriptOptions,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
     let tab = opt_str(args, "tab");
     match name {
         "tabs" => {
@@ -308,7 +331,10 @@ async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> 
             let quick = page.quick();
             let page = &page;
             match name {
-                "navigate" => Ok(summary(&quick.navigate(arg_str(args, "url")?).await?)),
+                "navigate" => {
+                    let url = resolve_url(&options.base_url, arg_str(args, "url")?);
+                    Ok(summary(&quick.navigate(&url).await?))
+                }
                 "click" => {
                     let coords = (
                         args.get("x").and_then(Value::as_f64),
@@ -482,9 +508,9 @@ async fn dispatch(browser: &Browser, name: &str, args: &Value) -> Result<Value> 
 
 /// Runs the bridge call `name` with JSON `args` and returns a JSON envelope:
 /// `{"ok": value}` or `{"error": message}`.
-async fn bridge(browser: &Browser, name: &str, args: &str) -> String {
+async fn bridge(env: &Env, name: &str, args: &str) -> String {
     let parsed: Value = serde_json::from_str(args).unwrap_or(Value::Null);
-    match dispatch(browser, name, &parsed).await {
+    match dispatch(env, name, &parsed).await {
         Ok(v) => json!({"ok": v}).to_string(),
         Err(e) => json!({"error": e.to_string()}).to_string(),
     }
@@ -557,7 +583,7 @@ impl Clock {
 /// text, or an error description; an empty description means the script ran
 /// out of time while awaiting.
 async fn execute(
-    browser: Browser,
+    env: Env,
     script: String,
     opts: RunOptions,
     logs: Arc<Mutex<Vec<String>>>,
@@ -572,15 +598,15 @@ async fn execute(
     let ctx = AsyncContext::full(&rt).await.map_err(|e| e.to_string())?;
     let call_clock = clock.clone();
     let run = ctx.async_with(async move |ctx: Ctx<'_>| {
-        let call_browser = browser.clone();
+        let call_env = env.clone();
         let call = Function::new(
             ctx.clone(),
             Async(move |name: String, args: String| {
-                let b = call_browser.clone();
+                let e = call_env.clone();
                 let c = call_clock.clone();
                 async move {
                     c.begin();
-                    let answer = bridge(&b, &name, &args).await;
+                    let answer = bridge(&e, &name, &args).await;
                     c.end();
                     answer
                 }
@@ -590,7 +616,10 @@ async fn execute(
         .map_err(|e| e.to_string())?;
         let sink = logs.clone();
         let log = Function::new(ctx.clone(), move |line: String| {
-            lock(&sink).push(line);
+            let mut held = lock(&sink);
+            if held.len() < MOST_LOGS {
+                held.push(line);
+            }
         })
         .catch(&ctx)
         .map_err(|e| e.to_string())?;
@@ -602,11 +631,29 @@ async fn execute(
         )
         .catch(&ctx)
         .map_err(|e| e.to_string())?;
+        let marker = env.clone();
+        let mark = Function::new(ctx.clone(), move || marker.script.mark())
+            .catch(&ctx)
+            .map_err(|e| e.to_string())?;
+        let checker = env.clone();
+        let check = Function::new(
+            ctx.clone(),
+            move |name: String, ok: bool, detail: String| {
+                lock_state(&checker).checks.push(Check { name, ok, detail });
+            },
+        )
+        .catch(&ctx)
+        .map_err(|e| e.to_string())?;
         let globals = ctx.globals();
         globals
             .set("__call", call)
             .and_then(|_| globals.set("__sleep", nap))
             .and_then(|_| globals.set("__log", log))
+            .and_then(|_| globals.set("__mark", mark))
+            .and_then(|_| globals.set("__check", check))
+            .and_then(|_| globals.set("__tab", opts.script.tab.clone()))
+            .and_then(|_| globals.set("__human", opts.script.human))
+            .and_then(|_| globals.set("__limit", opts.script.limit))
             .catch(&ctx)
             .map_err(|e| e.to_string())?;
         ctx.eval::<(), _>(PRELUDE)
@@ -643,20 +690,26 @@ async fn execute(
 /// # Errors
 /// Fails only when no tab is available or the sandbox thread panics.
 pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<RunOutcome> {
-    let page = browser.active().await?;
+    let tab = opts.script.tab.clone();
+    let page = browser.page(tab.as_deref()).await?;
     let mark = page.mark();
     let start_tab = page.id().to_string();
     let logs = Arc::new(Mutex::new(Vec::new()));
     let clock = Clock::new(opts.budget);
+    let env = Env {
+        browser: browser.clone(),
+        script: Arc::new(Script::new(opts.script.clone())),
+    };
     let handle = tokio::runtime::Handle::current();
-    let (b, s, o, l, c) = (
-        browser.clone(),
+    let (e, s, o, l, c) = (
+        env.clone(),
         script.to_string(),
         opts.clone(),
         logs.clone(),
         clock.clone(),
     );
-    let joined = tokio::task::spawn_blocking(move || handle.block_on(execute(b, s, o, l, c))).await;
+    let joined = tokio::task::spawn_blocking(move || handle.block_on(execute(e, s, o, l, c))).await;
+    contexts::close_all(&env).await;
     let raw = joined.map_err(|e| Error::Script(format!("sandbox thread failed: {e}")))?;
     let elapsed = clock.start.elapsed();
     let (value, error) = match raw {
@@ -667,15 +720,31 @@ pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<Ru
         Err(e) if clock.expired() => (None, Some(out_of_time(&opts, elapsed, &e))),
         Err(e) => (None, Some(e)),
     };
-    let outcome = final_outcome(browser, &mark, &start_tab, opts.diff).await;
+    let outcome = final_outcome(browser, &mark, &start_tab, tab.as_deref(), opts.diff).await;
     let logs = lock(&logs).clone();
+    let report = {
+        let state = lock_state(&env);
+        Report {
+            checks: state.checks.clone(),
+            steps: env.script.steps.load(Ordering::SeqCst),
+            api_used: env.script.used.load(Ordering::SeqCst) || !state.contexts.is_empty(),
+            recipe: None,
+            recording: None,
+        }
+    };
     Ok(RunOutcome {
         value,
         logs,
         error,
         outcome,
         elapsed_ms: elapsed.as_millis() as u64,
+        report,
     })
+}
+
+/// Locks the mutable state of a run.
+fn lock_state(env: &Env) -> MutexGuard<'_, State> {
+    lock(&env.script.state)
 }
 
 /// The error of a script stopped for time: quiet for its budget, or at
@@ -703,9 +772,14 @@ async fn final_outcome(
     browser: &Browser,
     mark: &Mark,
     start_tab: &str,
+    tab: Option<&str>,
     mode: DiffMode,
 ) -> Option<Outcome> {
-    let page = browser.active().await.ok()?.with_diff(mode);
+    let page = match tab {
+        Some(tab) => browser.page(Some(tab)).await.ok()?,
+        None => browser.active().await.ok()?,
+    }
+    .with_diff(mode);
     let base = if page.id() == start_tab {
         mark.clone()
     } else {

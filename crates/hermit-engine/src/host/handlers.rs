@@ -28,15 +28,15 @@ use super::state;
 
 /// The platform's native cursor handle, as `on_cursor_change` receives it.
 #[cfg(target_os = "linux")]
-type NativeCursor = ::std::os::raw::c_ulong;
+pub(crate) type NativeCursor = ::std::os::raw::c_ulong;
 
 /// The platform's native cursor handle, as `on_cursor_change` receives it.
 #[cfg(target_os = "macos")]
-type NativeCursor = *mut u8;
+pub(crate) type NativeCursor = *mut u8;
 
 /// The platform's native cursor handle, as `on_cursor_change` receives it.
 #[cfg(windows)]
-type NativeCursor = cef::sys::HCURSOR;
+pub(crate) type NativeCursor = cef::sys::HCURSOR;
 
 /// Returns the null window handle, the parent of every windowless browser.
 #[cfg(target_os = "linux")]

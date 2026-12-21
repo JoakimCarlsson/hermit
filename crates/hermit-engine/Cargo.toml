@@ -4,6 +4,7 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 build = "build.rs"
+links = "hermit_engine"
 
 [features]
 default = ["cef"]

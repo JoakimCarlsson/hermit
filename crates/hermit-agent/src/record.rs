@@ -4,7 +4,8 @@
 //! per tool call and `NNNN.png` with the acting tab after each call that acts
 //! on a page. [`write_replay`] turns such a directory into one self-contained
 //! `index.html`. Recordings stay on the local disk; secrets are redacted by
-//! [`redact_args`] and `Page::is_secret_field` before anything is written.
+//! [`redact_call`] and the secret fields check of `ToolSet::call_as` before
+//! anything is written.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -14,19 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::page::Page;
-
 /// Longest result text kept in a step, in bytes.
 const RESULT_CAP: usize = 4096;
 
 /// Replacement for every redacted value.
 pub const REDACTED: &str = "[redacted]";
-
-/// Argument key fragments whose values are always redacted.
-const SECRET_KEYS: [&str; 3] = ["password", "token", "secret"];
-
-/// Function body telling whether `this` is a credential input.
-const SECRET_JS: &str = "function() { if (!(this instanceof HTMLInputElement)) return false; if (this.type === 'password') return true; return /(^|\\s)(one-time-code|current-password|new-password)(\\s|$)/i.test(this.getAttribute('autocomplete') || ''); }";
 
 /// The replay page; `__STEPS__` is replaced by the steps as JSON.
 const REPLAY_HTML: &str = include_str!("replay.html");
@@ -108,24 +101,29 @@ impl Recorder {
     }
 }
 
-impl Page {
-    /// Whether the element of `reference` (the focused element when `None`)
-    /// takes credentials: `type=password` or an `autocomplete` of
-    /// `one-time-code`, `current-password` or `new-password`. Answers
-    /// `true` when it cannot tell.
-    pub(crate) async fn is_secret_field(&self, reference: Option<&str>) -> bool {
-        let answer = match reference {
-            Some(r) => match self.resolve(r).await {
-                Ok((_, object)) => self.call_on(&object, SECRET_JS, vec![]).await,
-                Err(e) => Err(e),
-            },
-            None => {
-                self.eval(&format!("({SECRET_JS}).call(document.activeElement)"))
-                    .await
-            }
-        };
-        answer.map_or(true, |v| v != Value::Bool(false))
-    }
+/// Whether `key` names a secret: a password, token, key, cookie or the like.
+pub(crate) fn secret_name(key: &str) -> bool {
+    let name = key.to_lowercase();
+    name.starts_with("pass")
+        || ["password", "passphrase", "passwd", "passcode"]
+            .iter()
+            .any(|ending| name.ends_with(ending))
+        || [
+            "token",
+            "secret",
+            "apikey",
+            "api-key",
+            "api_key",
+            "credential",
+            "privatekey",
+            "private-key",
+            "private_key",
+            "cookie",
+            "auth",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+        || name == "otp"
 }
 
 /// Copies `args` with the value of every key named like a password, token or
@@ -137,8 +135,8 @@ pub fn redact_args(args: &Value, secret_field: bool) -> Value {
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(k, v)| {
-                    let lower = k.to_lowercase();
-                    let hide = SECRET_KEYS.iter().any(|s| lower.contains(s))
+                    let empty = v.is_null() || v.as_str() == Some("");
+                    let hide = (secret_name(k) && !empty)
                         || (secret_field && (k == "text" || k == "value"));
                     let v = if hide {
                         Value::String(REDACTED.into())
@@ -154,6 +152,33 @@ pub fn redact_args(args: &Value, secret_field: bool) -> Value {
     }
 }
 
+/// Copies the arguments of a call to the tool `tool` (named without a
+/// `browser_` prefix) as [`redact_args`] does, and replaces what is typed into
+/// every field that holds a secret: `secrets` says, for `type` and `fill`,
+/// whether their field is secret and, for `fill_form`, whether each entry of
+/// `fields` is.
+#[must_use]
+pub fn redact_call(tool: &str, args: &Value, secrets: &[bool]) -> Value {
+    let single = matches!(tool, "type" | "fill") && secrets.first().copied().unwrap_or(false);
+    let mut kept = redact_args(args, single);
+    if tool == "fill_form"
+        && let Some(Value::Array(fields)) = kept.get_mut("fields")
+    {
+        for (at, field) in fields.iter_mut().enumerate() {
+            if let Value::Object(entry) = field
+                && secrets.get(at).copied().unwrap_or(false)
+            {
+                for key in ["text", "value"] {
+                    if entry.contains_key(key) {
+                        entry.insert(key.to_string(), Value::String(REDACTED.into()));
+                    }
+                }
+            }
+        }
+    }
+    kept
+}
+
 /// Cuts `text` to at most `max` bytes on a character boundary.
 fn truncate(text: &str, max: usize) -> &str {
     let mut end = max.min(text.len());
@@ -163,13 +188,10 @@ fn truncate(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// Formats `time` as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC.
-fn utc(time: SystemTime) -> String {
-    let d = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = i64::try_from(d.as_secs()).unwrap_or(0);
-    let days = secs.div_euclid(86_400);
-    let rest = secs.rem_euclid(86_400);
-    let z = days + 719_468;
+/// The calendar day `secs` seconds after the epoch falls on, as year, month
+/// and day, in UTC.
+pub(crate) fn civil_day(secs: i64) -> (i64, i64, i64) {
+    let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -177,7 +199,15 @@ fn utc(time: SystemTime) -> String {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// Formats `time` as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC.
+fn utc(time: SystemTime) -> String {
+    let d = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = i64::try_from(d.as_secs()).unwrap_or(0);
+    let rest = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_day(secs);
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
         rest / 3600,
@@ -234,5 +264,15 @@ mod tests {
     fn truncates_on_boundary() {
         assert_eq!(truncate("aéb", 2), "a");
         assert_eq!(truncate("abc", 10), "abc");
+    }
+
+    /// What is typed into secret fields of `fill_form` is redacted per entry.
+    #[test]
+    fn fill_form_entries() {
+        let args = json!({"fields": [{"ref": "1", "value": "a"}, {"ref": "2", "value": "b"}]});
+        let kept = redact_call("fill_form", &args, &[false, true]);
+        assert_eq!(kept["fields"][0]["value"], "a");
+        assert_eq!(kept["fields"][1]["value"], REDACTED);
+        assert!(secret_name("newPassword") && secret_name("x-api-key") && !secret_name("ref"));
     }
 }

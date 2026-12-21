@@ -320,3 +320,47 @@ async fn large_result_is_stored_and_readable() {
     assert!(missing.is_err());
     env.close().await;
 }
+
+/// A script written against the browser helper's API goes to a page with a
+/// base address, checks, saves as a recipe and answers with JSON; the recipe
+/// runs again by name.
+#[tokio::test(flavor = "multi_thread")]
+async fn script_api_answers_json_and_saves_recipes() {
+    let env = Env::new().await;
+    let tools = ToolSet::from_browser(env.browser.clone(), ToolOptions::default());
+    let base = env.url("");
+    let script = "await page.goto('/login.html'); check('has form', (await page.url()).endsWith('/login.html'), 'url'); log('went'); return await page.title();";
+    let first = tools
+        .call(
+            "run",
+            serde_json::json!({"script": script, "base_url": base, "save": "Login Check"}),
+        )
+        .await
+        .unwrap();
+    let text = first
+        .text
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .unwrap()
+        .to_string();
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(
+        (answer["passed"].as_u64(), answer["failed"].as_u64()),
+        (Some(1), Some(0))
+    );
+    assert_eq!(answer["recipe"], "login-check");
+    assert_eq!(answer["logs"][0], "went");
+    assert!(answer["steps"].as_u64().unwrap() >= 2, "{answer}");
+    let again = tools
+        .call("run", serde_json::json!({"recipe": "login-check"}))
+        .await
+        .unwrap();
+    assert!(again.text.contains("\"ok\":true"), "{}", again.text);
+    let listed = tools
+        .call("run", serde_json::json!({"list": true}))
+        .await
+        .unwrap();
+    assert!(listed.text.contains("login-check"), "{}", listed.text);
+    env.close().await;
+}

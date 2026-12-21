@@ -12,6 +12,8 @@ use crate::cdp::{Cdp, lock};
 use crate::diff::DiffMode;
 use crate::downloads::{self, Downloads};
 use crate::error::{Error, Result};
+use crate::ext::Shared;
+use crate::host::{self, HostFeed, PageHost};
 use crate::page::{Outcome, Page};
 
 /// Summary of one open tab.
@@ -50,6 +52,9 @@ struct BrowserState {
     adopted: HashSet<String>,
     /// Whether the browser opens windowless tabs for `window.open`, once known.
     windowless_tabs: Option<bool>,
+    /// Whether every page of the connection counts as owned, as for a
+    /// browser an embedder hosts.
+    owns_all: bool,
 }
 
 /// Starts a task feeding the browser's download events into `downloads`.
@@ -75,6 +80,10 @@ pub struct Browser {
     state: Arc<Mutex<BrowserState>>,
     /// Download bookkeeping shared with the pages.
     downloads: Arc<Downloads>,
+    /// The program that owns the pages, for a hosted browser.
+    host: Option<Arc<dyn PageHost>>,
+    /// What the pages and tool calls of the connection share.
+    shared: Arc<Shared>,
 }
 
 impl Browser {
@@ -96,7 +105,63 @@ impl Browser {
             cdp,
             state: Arc::new(Mutex::new(BrowserState::default())),
             downloads,
+            host: None,
+            shared: Arc::new(Shared::new()),
         })
+    }
+
+    /// A browser made of the pages of `host`, driven in-process: no port is
+    /// opened. Every page of the host counts as owned. The returned feed is
+    /// how the host reports what its pages emit and when they open or close.
+    pub fn hosted(host: Arc<dyn PageHost>) -> (Browser, HostFeed) {
+        let (cdp, feed) = host::hosted(host.clone());
+        let downloads = Arc::new(Downloads::new(downloads::default_dir()));
+        let state = BrowserState {
+            owns_all: true,
+            ..BrowserState::default()
+        };
+        let browser = Browser {
+            cdp,
+            state: Arc::new(Mutex::new(state)),
+            downloads,
+            host: Some(host),
+            shared: Arc::new(Shared::with_host(true)),
+        };
+        (browser, feed)
+    }
+
+    /// The program that owns the pages, when the browser is hosted.
+    pub fn host(&self) -> Option<&Arc<dyn PageHost>> {
+        self.host.as_ref()
+    }
+
+    /// What the pages and tool calls of the connection share.
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    /// Attaches to the page `id`, opened outside the tab list (a page of a
+    /// context), and counts it as created by this connection. It does not
+    /// become the active tab.
+    ///
+    /// # Errors
+    /// Fails when the page cannot be attached.
+    pub(crate) async fn claim(&self, id: &str) -> Result<Page> {
+        let page = Page::attach(&self.cdp, id, self.downloads.clone(), self.shared.clone()).await?;
+        let mut state = lock(&self.state);
+        state.pages.insert(id.to_string(), page.clone());
+        state.created.push(id.to_string());
+        Ok(page)
+    }
+
+    /// Forgets the page `id` made by [`Browser::claim`], after it was closed.
+    pub(crate) fn release(&self, id: &str) {
+        let mut state = lock(&self.state);
+        state.pages.remove(id);
+        state.created.retain(|held| held != id);
+        if state.active.as_deref() == Some(id) {
+            state.active = None;
+        }
     }
 
     /// Makes the browser save downloads under `dir` (created when missing)
@@ -293,7 +358,7 @@ impl Browser {
     /// Whether this connection owns tab `id` (created or adopted it).
     fn owns(&self, id: &str) -> bool {
         let state = lock(&self.state);
-        state.created.iter().any(|c| c == id) || state.adopted.contains(id)
+        state.owns_all || state.created.iter().any(|c| c == id) || state.adopted.contains(id)
     }
 
     /// Refuses tab `id` unless this connection owns it.
@@ -405,7 +470,13 @@ impl Browser {
         if let Some(p) = lock(&self.state).pages.get(&wanted) {
             return Ok(p.clone());
         }
-        let page = Page::attach(&self.cdp, &wanted, self.downloads.clone()).await?;
+        let page = Page::attach(
+            &self.cdp,
+            &wanted,
+            self.downloads.clone(),
+            self.shared.clone(),
+        )
+        .await?;
         lock(&self.state).pages.insert(wanted.clone(), page.clone());
         Ok(page)
     }
@@ -457,7 +528,7 @@ impl Browser {
             .collect();
         state.pages.retain(|id, _| live.contains(id));
         let owned = |state: &BrowserState, id: &str| {
-            state.created.iter().any(|c| c == id) || state.adopted.contains(id)
+            state.owns_all || state.created.iter().any(|c| c == id) || state.adopted.contains(id)
         };
         if state.active.as_ref().is_none_or(|a| !live.contains(a)) {
             state.active = live.iter().find(|id| owned(&state, id)).cloned();
