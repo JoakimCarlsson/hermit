@@ -82,6 +82,12 @@ jobs:
       - if: failure() && runner.os == 'macOS'
         name: Show the app bundle and why its subprocesses did not start
         run: |
-          find build/debug/hermit.app -maxdepth 4 | head -40
-          codesign --verify --deep --strict -v build/debug/hermit.app || true
-          /usr/bin/log show --last 30m --style compact --predicate 'eventMessage CONTAINS[c] "hermit Helper"' | tail -n 60 || true
+          app=build/debug/hermit.app
+          gpu="$app/Contents/Frameworks/hermit Helper (GPU).app/Contents/MacOS/hermit Helper (GPU)"
+          echo "== GPU helper started by hand"
+          "$gpu" --type=gpu-process --enable-logging=stderr --v=1 & pid=$!; sleep 5; kill $pid 2>/dev/null; wait $pid; echo "exit $?"
+          echo "== helper started by hand"
+          mkdir -p ~/.cache/scratch/hermit/diag
+          "$app/Contents/MacOS/hermit" --profile ~/.cache/scratch/hermit/diag/p --cdp-port 0 & pid=$!; sleep 8; kill $pid 2>/dev/null; wait $pid; echo "exit $?"
+          tail -n 40 ~/.cache/scratch/hermit/diag/p/hermit-cef.log || true
+          /usr/bin/log show --last 30m --style compact --predicate 'process BEGINSWITH "hermit" OR eventMessage CONTAINS[c] "hermit Helper (GPU)"' | grep -iv tcc | tail -n 80 || true

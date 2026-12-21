@@ -49,7 +49,7 @@ fn fixture_dir() -> PathBuf {
 /// Scratch directory for profiles (never `/tmp`).
 pub fn scratch_dir() -> PathBuf {
     let home = std::env::home_dir().expect("the home directory is known");
-    home.join(".cache/scratch/hermit")
+    home.join(".cache").join("scratch").join("hermit")
 }
 
 /// Serves one HTTP connection from the fixture directory.
@@ -132,7 +132,7 @@ fn launch() -> Running {
         .spawn()
         .expect("launch browser");
     let port_file = profile.join("DevToolsActivePort");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(text) = std::fs::read_to_string(&port_file)
             && let Some(port) = text

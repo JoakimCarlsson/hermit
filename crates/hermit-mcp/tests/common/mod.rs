@@ -33,7 +33,7 @@ fn fixture_dir() -> PathBuf {
 /// Scratch directory (never `/tmp`), created on demand.
 pub fn scratch_dir() -> PathBuf {
     let home = std::env::home_dir().expect("the home directory is known");
-    let dir = home.join(".cache/scratch/hermit");
+    let dir = home.join(".cache").join("scratch").join("hermit");
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     dir
 }
