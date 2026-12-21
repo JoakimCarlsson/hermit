@@ -23,6 +23,11 @@ adblock = { version = "0.13", default-features = false, features = [
   "full-regex-handling",
 ] }
 libc = "0.2"
+objc2 = "0.6"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Console",
+] }
 png = "0.18"
 regex = { version = "1", default-features = false, features = [
   "std",

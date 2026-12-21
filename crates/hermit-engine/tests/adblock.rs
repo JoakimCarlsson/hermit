@@ -40,14 +40,21 @@ const GIF: &[u8] = &[
     0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
 ];
 
+/// Path of the helper: the bundle `hermit.app` next to the binary cargo built
+/// for these tests on macOS, that binary itself elsewhere.
+fn helper_binary() -> PathBuf {
+    let built = PathBuf::from(env!("CARGO_BIN_EXE_hermit"));
+    built
+        .parent()
+        .and_then(hermit_engine::launcher::helper_in)
+        .unwrap_or(built)
+}
+
 /// Points `TMPDIR` at a short scratch directory once and returns the scratch root.
 fn scratch_root() -> PathBuf {
     static INIT: Once = Once::new();
-    let home = std::env::var_os("HOME").expect("HOME is set");
-    let root = Path::new(&home)
-        .join(".cache")
-        .join("scratch")
-        .join("hermit");
+    let home = std::env::home_dir().expect("the home directory is known");
+    let root = home.join(".cache").join("scratch").join("hermit");
     INIT.call_once(|| {
         let tmp = root.join("t");
         std::fs::create_dir_all(&tmp).unwrap();
@@ -208,7 +215,7 @@ fn start_helper(scratch: &Scratch, adblock: bool) -> Helper {
         profile_dir: Some(scratch.path().join("profile")),
         width: 800,
         height: 600,
-        helper_path: Some(PathBuf::from(env!("CARGO_BIN_EXE_hermit"))),
+        helper_path: Some(helper_binary()),
         adblock,
         adblock_lists: vec![list],
         ..HelperOptions::default()

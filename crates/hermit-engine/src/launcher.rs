@@ -15,8 +15,36 @@ use crate::protocol::{self, AdblockAllowlist, HelperMessage, HostMessage, Protoc
 /// Environment variable that names the helper binary.
 pub const HELPER_ENV: &str = "HERMIT_HELPER";
 
-/// File name of the helper binary.
+/// File name of the helper binary, without the platform's executable suffix.
 pub const HELPER_NAME: &str = "hermit";
+
+/// Where the helper executable sits relative to a directory that holds it.
+///
+/// On macOS the helper must run from its app bundle (`hermit.app`), since CEF
+/// loads its framework and helper apps relative to the bundle. On Windows the
+/// file is `hermit.exe`.
+#[cfg(target_os = "macos")]
+const HELPER_PATHS: &[&str] = &["hermit.app/Contents/MacOS/hermit"];
+
+/// Where the helper executable sits relative to a directory that holds it.
+#[cfg(windows)]
+const HELPER_PATHS: &[&str] = &["hermit.exe"];
+
+/// Where the helper executable sits relative to a directory that holds it.
+#[cfg(not(any(target_os = "macos", windows)))]
+const HELPER_PATHS: &[&str] = &["hermit"];
+
+/// Returns the helper executable inside `dir`, if there is one.
+///
+/// Looks for the platform's layout: `hermit`, `hermit.exe`, or the macOS app
+/// bundle `hermit.app`.
+#[must_use]
+pub fn helper_in(dir: &Path) -> Option<PathBuf> {
+    HELPER_PATHS
+        .iter()
+        .map(|relative| dir.join(relative))
+        .find(|candidate| candidate.is_file())
+}
 
 /// Environment variable that names a directory holding another CEF runtime
 /// (for example the codec-enabled build of `make cef-codecs`). The helper
@@ -189,12 +217,10 @@ fn exe_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Looks for an executable called `name` in the `PATH` directories.
-fn search_path(name: &str) -> Option<PathBuf> {
+/// Looks for the helper in the `PATH` directories.
+fn search_path() -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    std::env::split_paths(&paths).find_map(|dir| helper_in(&dir))
 }
 
 /// Locates the helper binary.
@@ -226,13 +252,10 @@ pub fn find_helper(explicit: Option<&Path>) -> Result<PathBuf> {
             )))
         };
     }
-    for dir in exe_dirs() {
-        let candidate = dir.join(HELPER_NAME);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
+    if let Some(found) = exe_dirs().iter().find_map(|dir| helper_in(dir)) {
+        return Ok(found);
     }
-    search_path(HELPER_NAME).ok_or_else(|| {
+    search_path().ok_or_else(|| {
         LauncherError::HelperNotFound(format!(
             "no helper_path, no {HELPER_ENV}, none next to the executable, none on PATH"
         ))

@@ -1,0 +1,17 @@
+name: CEF build dependencies
+description: Installs what the cef-dll-sys build needs (CMake, Ninja, a C++ compiler) and restores the CEF runtime cache in $CEF_PATH.
+
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: brew install ninja
+    - uses: actions/cache@v4
+      with:
+        path: .cef
+        key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cef-${{ runner.os }}-${{ runner.arch }}-

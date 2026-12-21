@@ -93,6 +93,27 @@ If the cache directory is moved after a build, either rebuild or set
    run `make lint test`, and update the table above.
 4. Old runtimes under `~/.cache/hermit/cef/` can be deleted.
 
+## macOS and Windows
+
+The same pin builds on macOS (arm64) and Windows (x86_64); `make cef` fetches
+the runtime for the host platform into `$CEF_PATH/<cef-version>/cef_<os>_<arch>/`.
+
+* **Windows.** cef-dll-sys copies `libcef.dll` and the resources next to the
+  built binaries, where the helper finds them; the build needs CMake and MSVC.
+  The helper is `hermit.exe`; Ctrl-C and console close start the same graceful
+  shutdown as SIGTERM on Unix.
+* **macOS.** CEF has to run from an app bundle: `hermit.app/Contents/MacOS/hermit`
+  loads `Chromium Embedded Framework.framework` from `Contents/Frameworks/` at
+  start-up, and CEF starts its subprocesses from the `hermit Helper*.app`
+  bundles next to it. `scripts/bundle-macos.sh` builds that layout and ad-hoc
+  signs it; `make build` runs it on macOS, and `make bundle PROFILE=release`
+  bundles a release build. The launcher and `hermit-mcp` look for
+  `hermit.app` next to themselves. The build needs Xcode's command line tools,
+  CMake and Ninja.
+
+The release workflow (`.github/workflows/release.yml`) ships one archive per
+platform with the helper, `hermit-mcp` and the CEF runtime laid out this way.
+
 ## Helper behaviour worth knowing
 
 * The sandbox is off (`no_sandbox`): the setuid `chrome-sandbox` helper cannot

@@ -6,6 +6,8 @@ mod fetch;
 mod filter;
 mod handlers;
 mod input;
+#[cfg(target_os = "macos")]
+mod mac;
 mod prefs;
 mod process;
 mod scan;
@@ -30,7 +32,6 @@ use cef::{
 };
 use hermit_engine::cdp;
 use hermit_engine::cli::{CliOptions, Mode, Parsed, USAGE};
-use hermit_engine::paths::libcef_dir_from_maps;
 use hermit_engine::privacy;
 use hermit_engine::protocol::{self, HelperMessage, HostMessage, PROTOCOL_VERSION, Ready};
 use hermit_engine::writer::Output;
@@ -48,6 +49,10 @@ const EXIT_FAILURE: u8 = 1;
 
 /// Runs the helper: a CEF subprocess, or the browser process.
 pub fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    let Some(_library) = mac::load_framework() else {
+        return ExitCode::from(EXIT_FAILURE);
+    };
     let _ = api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
     let is_browser = args
@@ -108,13 +113,28 @@ fn build_settings(options: &CliOptions, profile: &Path, port: u16) -> Settings {
         locale: CefString::from("en-US"),
         ..Default::default()
     };
-    let maps = fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    if let Some(dir) = libcef_dir_from_maps(&maps) {
-        settings.resources_dir_path = text(&dir);
-        settings.locales_dir_path = text(&dir.join("locales"));
-    }
+    apply_resource_dirs(&mut settings);
     settings
 }
+
+/// Points CEF at the resources next to the loaded `libcef.so`.
+///
+/// The library may come from the cache directory through the runpath, not from
+/// next to the executable, so its real location is read from
+/// `/proc/self/maps`; `resources.pak`, `icudtl.dat` and `locales/` sit there.
+#[cfg(target_os = "linux")]
+fn apply_resource_dirs(settings: &mut Settings) {
+    let maps = fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    if let Some(dir) = hermit_engine::paths::libcef_dir_from_maps(&maps) {
+        settings.resources_dir_path = CefString::from(dir.to_string_lossy().as_ref());
+        settings.locales_dir_path = CefString::from(dir.join("locales").to_string_lossy().as_ref());
+    }
+}
+
+/// Leaves the resource directories to CEF, which finds them in the framework
+/// bundle on macOS and next to `libcef.dll` on Windows.
+#[cfg(not(target_os = "linux"))]
+fn apply_resource_dirs(_settings: &mut Settings) {}
 
 /// Sends `ready` once CDP answers and the browser exists.
 fn announce_ready(port: u16) {
@@ -225,6 +245,8 @@ fn run_browser(args: &Args, options: CliOptions) -> ExitCode {
         std::ptr::null_mut(),
     );
     let settings = build_settings(&options, &profile, port);
+    #[cfg(target_os = "macos")]
+    mac::init_application();
     if initialize(
         Some(args.as_main_args()),
         Some(&settings),

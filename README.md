@@ -19,6 +19,9 @@ A Chromium-based browser stack in Rust for AI agents. It drives an unmodified CE
 - `make build`: build the workspace into `build/`.
 - `make bench`: benchmark through MCP with the real helper: a login as one `run` call and step by step, tool-definition size per profile, live pages, cold start, and the same tasks through playwright-mcp and chrome-devtools-mcp (started with `npx`) for comparison (`make bench-login` is an alias).
 - `make cef`: fetch the pinned CEF runtime (a no-op when present).
+- `make bundle`: on macOS, wrap the built helper into `hermit.app` (`make build` does it for debug builds; `PROFILE=release` for release builds).
+
+hermit runs on Linux, macOS and Windows; platform notes are in [docs/cef-runtime.md](docs/cef-runtime.md#macos-and-windows).
 
 ## Benchmark
 `make bench` (median of 3 runs, headless helper, debug build; tokens are bytes / 3):

@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_TARGET_DIR: build
+  CEF_PATH: ${{ github.workspace }}/.cef
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  check:
+    name: check the tag and test
+    runs-on: ubuntu-22.04
+    env:
+      HERMIT_TEST_BROWSER: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag matches the workspace version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match workspace version $version"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/cef-deps
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo build --workspace --locked
+      - run: cargo test --workspace --locked
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: ./.github/actions/cef-deps
+      - run: cargo build --release --locked -p hermit-engine -p hermit-mcp --bins --target ${{ matrix.target }}
+      - name: Archive the binaries and the CEF runtime
+        run: |
+          name="hermit-$TAG-${{ matrix.target }}"
+          src="build/${{ matrix.target }}/release"
+          out="dist/$name"
+          mkdir -p "$out"
+          cp README.md LICENSE "$out/"
+          case "${{ runner.os }}" in
+            Linux)
+              cp "$src/hermit" "$src/hermit-mcp" "$out/"
+              strip "$out/hermit" "$out/hermit-mcp"
+              (cd "$src" && cp ./*.so* ./*.pak ./*.bin ./*.dat ./*.json "../../../$out/")
+              cp -r "$src/locales" "$out/"
+              tar -C dist -cJf "dist/$name.tar.xz" "$name"
+              ;;
+            macOS)
+              bash scripts/bundle-macos.sh "$src" "$(ls -d "$CEF_PATH"/*/cef_macos_* | tail -n1)"
+              cp -R "$src/hermit.app" "$out/"
+              cp "$src/hermit-mcp" "$out/"
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+              ;;
+            Windows)
+              cp "$src/hermit.exe" "$src/hermit-mcp.exe" "$out/"
+              (cd "$src" && cp ./*.dll ./*.pak ./*.bin ./*.dat ./*.json "../../../$out/")
+              cp -r "$src/locales" "$out/"
+              (cd dist && 7z a "$name.zip" "$name" >/dev/null)
+              ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hermit-${{ matrix.target }}
+          path: |
+            dist/*.tar.xz
+            dist/*.tar.gz
+            dist/*.zip
+
+  release:
+    name: publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum hermit-* > SHA256SUMS
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --title "hermit $TAG" --generate-notes --verify-tag $prerelease

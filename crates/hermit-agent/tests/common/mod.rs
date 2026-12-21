@@ -48,8 +48,8 @@ fn fixture_dir() -> PathBuf {
 
 /// Scratch directory for profiles (never `/tmp`).
 pub fn scratch_dir() -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME is set");
-    PathBuf::from(home).join(".cache/scratch/hermit")
+    let home = std::env::home_dir().expect("the home directory is known");
+    home.join(".cache/scratch/hermit")
 }
 
 /// Serves one HTTP connection from the fixture directory.

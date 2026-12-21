@@ -25,7 +25,7 @@ pub fn browser_switches(options: &CliOptions) -> Vec<Switch> {
 /// Creates the windowless browser used by headless and offscreen modes.
 fn open_windowless() {
     let shared = state::shared();
-    let window_info = WindowInfo::default().set_as_windowless(0);
+    let window_info = WindowInfo::default().set_as_windowless(handlers::no_parent_window());
     let settings = handlers::windowless_settings();
     let mut client = handlers::new_client();
     let url = CefString::from(shared.options.url.as_str());

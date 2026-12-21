@@ -32,8 +32,8 @@ fn fixture_dir() -> PathBuf {
 
 /// Scratch directory (never `/tmp`), created on demand.
 pub fn scratch_dir() -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME is set");
-    let dir = PathBuf::from(home).join(".cache/scratch/hermit");
+    let home = std::env::home_dir().expect("the home directory is known");
+    let dir = home.join(".cache/scratch/hermit");
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     dir
 }
@@ -117,12 +117,15 @@ return await page.evaluate("document.querySelector('h1').textContent");"#
     )
 }
 
-/// Path of the hermit helper: `$HERMIT_HELPER` or `build/debug/hermit` of the workspace.
+/// Path of the hermit helper: `$HERMIT_HELPER`, or the helper of the
+/// workspace's `build/debug` in the platform's layout (`hermit`, `hermit.exe`
+/// or `hermit.app`).
 pub fn helper_path() -> PathBuf {
     if let Some(path) = std::env::var_os("HERMIT_HELPER") {
         return PathBuf::from(path);
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/debug/hermit")
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/debug");
+    hermit_engine::launcher::helper_in(&dir).unwrap_or_else(|| dir.join("hermit"))
 }
 
 /// Path of the `hermit-mcp` binary: the one cargo built for tests, or `build/debug/hermit-mcp`.
@@ -134,6 +137,7 @@ pub fn mcp_binary() -> PathBuf {
 }
 
 /// Tells whether any process still has `needle` on its command line.
+#[cfg(unix)]
 pub fn process_alive(needle: &str) -> bool {
     Command::new("pgrep")
         .arg("-f")
@@ -141,6 +145,52 @@ pub fn process_alive(needle: &str) -> bool {
         .stdout(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// Tells whether any process still has `needle` on its command line.
+#[cfg(windows)]
+pub fn process_alive(needle: &str) -> bool {
+    Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &windows_process_query(needle, "if ($p) { exit 0 } else { exit 1 }"),
+        ])
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Builds a PowerShell command that sets `$p` to the processes whose command
+/// line contains `needle`, then runs `then`.
+#[cfg(windows)]
+fn windows_process_query(needle: &str, then: &str) -> String {
+    let needle = needle.replace('\'', "''");
+    format!(
+        "$p = Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{needle}') -and $_.ProcessId -ne $PID }}; {then}"
+    )
+}
+
+/// Kills every process that has `needle` on its command line.
+#[cfg(unix)]
+pub fn kill_matching(needle: &str) {
+    let _ = Command::new("pkill").arg("-f").arg(needle).status();
+}
+
+/// Kills every process that has `needle` on its command line.
+#[cfg(windows)]
+pub fn kill_matching(needle: &str) {
+    let _ = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &windows_process_query(
+                needle,
+                "$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
+            ),
+        ])
+        .stdout(Stdio::null())
+        .status();
 }
 
 /// A headless Chromium started for a test; killed and cleaned up on drop.
@@ -212,10 +262,7 @@ impl Drop for Chromium {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = Command::new("pkill")
-            .arg("-f")
-            .arg(self.profile.display().to_string())
-            .status();
+        kill_matching(&self.profile.display().to_string());
         let _ = std::fs::remove_dir_all(&self.profile);
     }
 }

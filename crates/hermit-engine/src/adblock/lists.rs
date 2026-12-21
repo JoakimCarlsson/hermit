@@ -174,8 +174,8 @@ mod tests {
 
     /// Creates an empty scratch directory below the build output.
     fn scratch(name: &str) -> PathBuf {
-        let home = std::env::var_os("HOME").expect("HOME is set");
-        let dir = Path::new(&home)
+        let dir = std::env::home_dir()
+            .expect("the home directory is known")
             .join(".cache/scratch/hermit")
             .join(format!("lists-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

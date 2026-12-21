@@ -50,7 +50,7 @@ pub struct Downloads {
 
 /// The directory downloads go to unless configured: `~/.cache/hermit/downloads`.
 pub fn default_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".cache/hermit/downloads")
 }
 

@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_TARGET_DIR: build
+  CEF_PATH: ${{ github.workspace }}/.cef
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  lint:
+    name: clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: ./.github/actions/cef-deps
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build"
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            browser: /usr/bin/google-chrome
+          - os: macos-latest
+            browser: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+          - os: windows-latest
+            browser: C:\Program Files\Google\Chrome\Application\chrome.exe
+    env:
+      HERMIT_TEST_BROWSER: ${{ matrix.browser }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/cef-deps
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build"
+      - run: cargo build --workspace --locked
+      - if: runner.os == 'macOS'
+        run: bash scripts/bundle-macos.sh build/debug "$(ls -d "$CEF_PATH"/*/cef_macos_* | tail -n1)"
+      - run: cargo test --workspace --locked

@@ -26,6 +26,36 @@ use super::filter::{HermitLoads, HermitRequests, HermitResources};
 use super::scan;
 use super::state;
 
+/// The platform's native cursor handle, as `on_cursor_change` receives it.
+#[cfg(target_os = "linux")]
+type NativeCursor = ::std::os::raw::c_ulong;
+
+/// The platform's native cursor handle, as `on_cursor_change` receives it.
+#[cfg(target_os = "macos")]
+type NativeCursor = *mut u8;
+
+/// The platform's native cursor handle, as `on_cursor_change` receives it.
+#[cfg(windows)]
+type NativeCursor = cef::sys::HCURSOR;
+
+/// Returns the null window handle, the parent of every windowless browser.
+#[cfg(target_os = "linux")]
+pub fn no_parent_window() -> cef::sys::cef_window_handle_t {
+    0
+}
+
+/// Returns the null window handle, the parent of every windowless browser.
+#[cfg(target_os = "macos")]
+pub fn no_parent_window() -> cef::sys::cef_window_handle_t {
+    std::ptr::null_mut()
+}
+
+/// Returns the null window handle, the parent of every windowless browser.
+#[cfg(windows)]
+pub fn no_parent_window() -> cef::sys::cef_window_handle_t {
+    cef::sys::HWND(std::ptr::null_mut())
+}
+
 /// Maps a CEF cursor type to a CSS cursor name.
 pub fn css_cursor(kind: cef_cursor_type_t) -> &'static str {
     match kind {
@@ -218,7 +248,7 @@ wrap_display_handler! {
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
-            _cursor: ::std::os::raw::c_ulong,
+            _cursor: NativeCursor,
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> ::std::os::raw::c_int {
@@ -259,7 +289,7 @@ wrap_life_span_handler! {
                 return 0;
             }
             if let Some(window_info) = window_info {
-                *window_info = WindowInfo::default().set_as_windowless(0);
+                *window_info = WindowInfo::default().set_as_windowless(no_parent_window());
             }
             if let Some(client) = client {
                 *client = Some(new_client());

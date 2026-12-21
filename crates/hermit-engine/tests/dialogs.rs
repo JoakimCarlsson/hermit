@@ -10,7 +10,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -29,17 +29,24 @@ const BLANK_PAGE: &str = "<title>probe</title><body><input id=f type=file><input
 const UNLOAD_PAGE: &str = "<title>unload</title><body>stay<script>\
 window.addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'stay'; });</script>";
 
+/// Path of the helper: the bundle `hermit.app` next to the binary cargo built
+/// for these tests on macOS, that binary itself elsewhere.
+fn helper_binary() -> PathBuf {
+    let built = PathBuf::from(env!("CARGO_BIN_EXE_hermit"));
+    built
+        .parent()
+        .and_then(hermit_engine::launcher::helper_in)
+        .unwrap_or(built)
+}
+
 /// Points `TMPDIR` at a short scratch directory once, and returns the scratch root.
 ///
 /// Chromium puts its singleton socket below `$TMPDIR`, and socket paths are
 /// limited to about 100 bytes, so the directory has to be short.
 fn scratch_root() -> PathBuf {
     static INIT: Once = Once::new();
-    let home = std::env::var_os("HOME").expect("HOME is set");
-    let root = Path::new(&home)
-        .join(".cache")
-        .join("scratch")
-        .join("hermit");
+    let home = std::env::home_dir().expect("the home directory is known");
+    let root = home.join(".cache").join("scratch").join("hermit");
     INIT.call_once(|| {
         let tmp = root.join("t");
         std::fs::create_dir_all(&tmp).unwrap();
@@ -225,6 +232,7 @@ impl Drop for Site {
 }
 
 /// Reports whether process `pid` exists and is not a zombie.
+#[cfg(target_os = "linux")]
 fn alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -234,6 +242,27 @@ fn alive(pid: u32) -> bool {
                 .and_then(|rest| rest.trim().chars().next())
         })
         .is_some_and(|state| state != 'Z')
+}
+
+/// Reports whether process `pid` exists and is not a zombie.
+#[cfg(target_os = "macos")]
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|out| {
+            let state = String::from_utf8_lossy(&out.stdout);
+            !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+        })
+}
+
+/// Reports whether process `pid` exists.
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
 }
 
 /// A helper with one CDP socket on its first page.
@@ -261,7 +290,7 @@ impl Session {
             profile_dir: Some(profile.0.clone()),
             width: 800,
             height: 600,
-            helper_path: Some(PathBuf::from(env!("CARGO_BIN_EXE_hermit"))),
+            helper_path: Some(helper_binary()),
             adblock: false,
             ..HelperOptions::default()
         })

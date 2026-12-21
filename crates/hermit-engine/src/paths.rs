@@ -7,14 +7,15 @@ pub const CACHE_ENV: &str = "HERMIT_CACHE_DIR";
 
 /// Returns the hermit cache root: `$HERMIT_CACHE_DIR` or `~/.cache/hermit`.
 ///
-/// Falls back to `./.hermit-cache` when neither the override nor `HOME` is set.
+/// Falls back to `./.hermit-cache` when neither the override nor a home
+/// directory is known.
 #[must_use]
 pub fn cache_root() -> PathBuf {
     if let Some(dir) = std::env::var_os(CACHE_ENV) {
         return PathBuf::from(dir);
     }
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(".cache").join("hermit"),
+    match std::env::home_dir() {
+        Some(home) => home.join(".cache").join("hermit"),
         None => PathBuf::from(".hermit-cache"),
     }
 }
@@ -49,7 +50,7 @@ mod tests {
     #[test]
     fn default_profile_is_below_cache_root() {
         assert!(default_profile().starts_with(cache_root()));
-        assert!(default_profile().ends_with("profiles/default"));
+        assert!(default_profile().ends_with(Path::new("profiles").join("default")));
     }
 
     /// The libcef directory is read from a maps line.

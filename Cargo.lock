@@ -663,10 +663,12 @@ dependencies = [
  "cef",
  "cef-dll-sys",
  "libc",
+ "objc2",
  "png",
  "serde",
  "serde_json",
  "tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

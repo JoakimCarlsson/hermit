@@ -7,7 +7,14 @@ build = "build.rs"
 
 [features]
 default = ["cef"]
-cef = ["dep:cef", "dep:cef-dll-sys", "dep:libc", "adblock"]
+cef = [
+  "dep:cef",
+  "dep:cef-dll-sys",
+  "dep:libc",
+  "dep:windows-sys",
+  "dep:objc2",
+  "adblock",
+]
 adblock = ["dep:adblock"]
 
 [lib]
@@ -34,9 +41,17 @@ path = "examples/startup_time.rs"
 adblock = { workspace = true, optional = true }
 cef = { workspace = true, optional = true }
 cef-dll-sys = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 png.workspace = true

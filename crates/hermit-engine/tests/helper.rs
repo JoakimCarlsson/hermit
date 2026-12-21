@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -15,9 +15,14 @@ use hermit_engine::launcher::{Helper, HelperOptions, Mode};
 use hermit_engine::netlog;
 use hermit_engine::protocol::{self, HelperMessage, HostMessage, Navigate, Resize};
 
-/// Path of the helper binary cargo built for these tests.
+/// Path of the helper: the bundle `hermit.app` next to the binary cargo built
+/// for these tests on macOS, that binary itself elsewhere.
 fn helper_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_hermit"))
+    let built = PathBuf::from(env!("CARGO_BIN_EXE_hermit"));
+    built
+        .parent()
+        .and_then(hermit_engine::launcher::helper_in)
+        .unwrap_or(built)
 }
 
 /// Points `TMPDIR` at a short scratch directory once, and returns the scratch root.
@@ -28,11 +33,8 @@ fn helper_binary() -> PathBuf {
 /// change ahead of all of them.
 fn scratch_root() -> PathBuf {
     static INIT: Once = Once::new();
-    let home = std::env::var_os("HOME").expect("HOME is set");
-    let root = Path::new(&home)
-        .join(".cache")
-        .join("scratch")
-        .join("hermit");
+    let home = std::env::home_dir().expect("the home directory is known");
+    let root = home.join(".cache").join("scratch").join("hermit");
     INIT.call_once(|| {
         let tmp = root.join("t");
         std::fs::create_dir_all(&tmp).unwrap();
@@ -79,8 +81,35 @@ fn options(mode: Mode, profile: &ScratchProfile) -> HelperOptions {
 }
 
 /// Reports whether a process with this id still exists.
+#[cfg(unix)]
 fn process_exists(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// Reports whether a process with this id still exists.
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
+}
+
+/// Kills the process `pid` at once, without letting it clean up.
+#[cfg(unix)]
+fn kill_hard(pid: u32) {
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+}
+
+/// Kills the process `pid` at once, without letting it clean up.
+#[cfg(windows)]
+fn kill_hard(pid: u32) {
+    let status = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "taskkill failed: {status:?}");
 }
 
 /// How long the privacy test lets the helper idle; Chromium's vendor
@@ -230,6 +259,7 @@ fn offscreen_delivers_frames_of_the_requested_size() {
 }
 
 /// SIGTERM makes the helper send `closed` and exit with status 0.
+#[cfg(unix)]
 #[test]
 fn sigterm_closes_the_helper_cleanly() {
     let profile = ScratchProfile::new("sigterm");
@@ -410,7 +440,7 @@ fn cookies_survive_a_kill() {
     );
     std::thread::sleep(Duration::from_secs(5));
     let pid = helper.pid();
-    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    kill_hard(pid);
     drop(socket);
     drop(helper);
     let helper = Helper::spawn(options(Mode::Headless, &profile)).unwrap();
