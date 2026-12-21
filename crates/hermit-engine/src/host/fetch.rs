@@ -123,7 +123,8 @@ wrap_urlrequest_client! {
             if let Ok(mut handle) = job.handle.lock() {
                 handle.take();
             }
-            next(job.cycle.clone());
+            let cycle = job.cycle.clone();
+            ui::post(move || next(cycle));
         }
     }
 }

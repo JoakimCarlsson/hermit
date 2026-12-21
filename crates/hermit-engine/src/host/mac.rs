@@ -43,6 +43,38 @@ fn framework_dir(exe: &Path, subprocess: bool) -> Option<PathBuf> {
     Some(exe.parent()?.join(relative).join(FRAMEWORK_DIR))
 }
 
+/// Where the parts of the helper's app bundle are.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BundleLayout {
+    /// The `hermit.app` directory.
+    pub bundle: PathBuf,
+    /// The CEF framework directory in `Contents/Frameworks`.
+    pub framework: PathBuf,
+    /// The executable of `hermit Helper.app`, from which CEF derives the
+    /// GPU, renderer, plugin and alerts helpers.
+    pub subprocess: PathBuf,
+}
+
+impl BundleLayout {
+    /// Returns the layout of the bundle whose main executable is `exe`
+    /// (`hermit.app/Contents/MacOS/hermit`), or `None` when `exe` does not sit
+    /// in a bundle.
+    pub fn of(exe: &Path) -> Option<Self> {
+        let contents = exe.parent()?.parent()?;
+        let bundle = contents.parent()?.to_path_buf();
+        let frameworks = contents.join("Frameworks");
+        Some(Self {
+            bundle,
+            framework: frameworks.join(FRAMEWORK_DIR),
+            subprocess: frameworks
+                .join(format!("{HELPER_PREFIX}.app"))
+                .join("Contents")
+                .join("MacOS")
+                .join(HELPER_PREFIX),
+        })
+    }
+}
+
 /// Loads the CEF framework; every CEF call must come after this.
 ///
 /// Returns the loader, which unloads the framework when dropped, or `None`
@@ -144,6 +176,25 @@ mod tests {
             Some(PathBuf::from(
                 "/a/hermit.app/Contents/MacOS/../Frameworks/Chromium Embedded Framework.framework"
             ))
+        );
+    }
+
+    /// The layout names the bundle, the framework and the base helper.
+    #[test]
+    fn bundle_layout_follows_the_main_executable() {
+        let layout = BundleLayout::of(Path::new("/a/hermit.app/Contents/MacOS/hermit")).unwrap();
+        assert_eq!(layout.bundle, PathBuf::from("/a/hermit.app"));
+        assert_eq!(
+            layout.framework,
+            PathBuf::from(
+                "/a/hermit.app/Contents/Frameworks/Chromium Embedded Framework.framework"
+            )
+        );
+        assert_eq!(
+            layout.subprocess,
+            PathBuf::from(
+                "/a/hermit.app/Contents/Frameworks/hermit Helper.app/Contents/MacOS/hermit Helper"
+            )
         );
     }
 }

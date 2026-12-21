@@ -131,9 +131,27 @@ fn apply_resource_dirs(settings: &mut Settings) {
     }
 }
 
-/// Leaves the resource directories to CEF, which finds them in the framework
-/// bundle on macOS and next to `libcef.dll` on Windows.
-#[cfg(not(target_os = "linux"))]
+/// Points CEF at the app bundle layout on macOS: the main bundle, the
+/// framework in its `Contents/Frameworks` and the `hermit Helper.app`
+/// subprocess executable next to it. Without these CEF starts its
+/// subprocesses from the main executable, which Chromium does not allow.
+#[cfg(target_os = "macos")]
+fn apply_resource_dirs(settings: &mut Settings) {
+    if let Some(layout) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(mac::BundleLayout::of)
+    {
+        let text = |value: &Path| CefString::from(value.to_string_lossy().as_ref());
+        settings.main_bundle_path = text(&layout.bundle);
+        settings.framework_dir_path = text(&layout.framework);
+        settings.browser_subprocess_path = text(&layout.subprocess);
+    }
+}
+
+/// Leaves the resource directories to CEF, which finds them next to
+/// `libcef.dll` on Windows.
+#[cfg(windows)]
 fn apply_resource_dirs(_settings: &mut Settings) {}
 
 /// Sends `ready` once CDP answers and the browser exists.
