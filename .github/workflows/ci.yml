@@ -88,7 +88,4 @@ jobs:
           mkdir -p ~/.cache/scratch/hermit/diag
           "$app/Contents/MacOS/hermit" --profile ~/.cache/scratch/hermit/diag/p --cdp-port 0 & pid=$!; sleep 8; kill $pid; wait $pid; echo "exit $?"
           tail -n 20 ~/.cache/scratch/hermit/diag/p/hermit-cef.log
-          for report in $(ls -t ~/Library/Logs/DiagnosticReports/*hermit* 2>/dev/null | head -n 2); do
-            echo "== $report"
-            head -c 12000 "$report"
-          done
+          ls -t ~/Library/Logs/DiagnosticReports/*hermit* 2>/dev/null | head -n 6 | tr '\n' '\0' | xargs -0 python3 scripts/crash-summary.py
