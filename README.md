@@ -17,7 +17,7 @@ A Chromium-based browser stack in Rust for AI agents. It drives an unmodified CE
 - `make lint`: check formatting and run clippy with warnings denied.
 - `make test`: build the workspace (including the helper) and run all tests.
 - `make build`: build the workspace into `build/`.
-- `make bench`: benchmark through MCP with the real helper: a login as one `run` call and step by step, tool-definition size per profile, live pages, cold start (`make bench-login` is an alias).
+- `make bench`: benchmark through MCP with the real helper: a login as one `run` call and step by step, tool-definition size per profile, live pages, cold start, and the same tasks through playwright-mcp and chrome-devtools-mcp (started with `npx`) for comparison (`make bench-login` is an alias).
 - `make cef`: fetch the pinned CEF runtime (a no-op when present).
 
 ## Benchmark
@@ -26,21 +26,45 @@ A Chromium-based browser stack in Rust for AI agents. It drives an unmodified CE
 ```
 login task (local fixture)
 mode                          calls   wall_ms   in_tokens   out_tokens  total_tokens
-A: one run call                   1       357         161           44           205
-B: step by step                   4       481          45          351           396
-C: step by step, diff none        6       489          77          117           194
+A: one run call                   1       284         161           78           239
+B: step by step                   4       434          45          290           335
+C: step by step, diff none        6       450          77          320           397
 
 tool definitions (tools/list result, tokens = bytes / 3)
 profile                       bytes    tokens
 --tools full                   6921      2307
---tools run                    1804       601
+--tools run                    1804       602
 
 live pages (tokens of the response, wall ms)
 page                       nav_tok  nav_ms  grep_tok grep_ms  read_tok read_ms
-news.ycombinator.com          3600    1108        13      52      5039       5
-en.wikipedia.org Rust         5090    1424       291     743      5020      34
+news.ycombinator.com          3589    1066        48      36      5058       6
+en.wikipedia.org Rust         5103    1623       325     511      5054      32
 
 helper cold start to first tool result (fresh profile): 137 ms
+
+comparison with other browser MCP servers (same steps, tokens = bytes / 3 for all)
+login step by step
+server                        calls   wall_ms   in_tokens   out_tokens  total_tokens
+hermit (B)                        4       434          45          290           335
+hermit (A, one run call)          1       284         161           78           239
+playwright-mcp 0.0.88             6       601          71          472           543
+chrome-devtools-mcp 1.17.0        6       813          81          302           383
+
+tool definitions
+server                        bytes    tokens
+hermit --tools full            6921      2307
+hermit --tools run             1804       602
+playwright-mcp 0.0.88         21867      7289
+chrome-devtools-mcp 1.17.0    38302     12768
+
+live pages: navigate, then a full snapshot (tokens of the response, wall ms)
+page                    server                        nav_tok  nav_ms  snap_tok snap_ms
+news.ycombinator.com    hermit                           3589    1066      3559      33
+                        playwright-mcp 0.0.88              80     890     14835      25
+                        chrome-devtools-mcp 1.17.0         41     950      8067      37
+en.wikipedia.org Rust   hermit                           5103    1623      5075     537
+                        playwright-mcp 0.0.88             108     642    167984     215
+                        chrome-devtools-mcp 1.17.0         69     569    156453     437
 ```
 
 Details in [docs/mcp.md](docs/mcp.md#benchmark).

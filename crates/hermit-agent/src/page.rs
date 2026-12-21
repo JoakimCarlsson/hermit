@@ -118,11 +118,12 @@ impl Outcome {
         self.render_with(self.diff.render_capped(store))
     }
 
-    /// Joins the message, url, dialog lines and an already rendered diff.
-    /// A summary diff makes the whole response one line.
+    /// Joins the message, url (unless the message already ends with it),
+    /// dialog lines and an already rendered diff. A summary diff makes the
+    /// whole response one line.
     fn render_with(&self, diff: String) -> String {
         let mut parts = vec![format!("ok: {}", self.message)];
-        if self.url_changed {
+        if self.url_changed && !self.message.ends_with(&self.url) {
             parts.push(format!("url: {}", self.url));
         }
         parts.extend(self.dialogs.iter().map(Dialog::line));

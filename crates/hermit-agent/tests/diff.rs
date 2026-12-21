@@ -10,9 +10,9 @@ fn full() -> SnapshotOptions {
     SnapshotOptions::default()
 }
 
-/// Adding elements yields only the changed lines plus three lines of context.
+/// Adding elements yields only the changed lines plus one line of context.
 #[tokio::test(flavor = "multi_thread")]
-async fn click_that_adds_elements_shows_three_lines_of_context() {
+async fn click_that_adds_elements_shows_one_line_of_context() {
     let env = Env::at("diff.html").await;
     let snap = env.page.snapshot(full()).await.unwrap().text();
     let add = ref_in(&snap, "button \"Add\"");
@@ -23,8 +23,8 @@ async fn click_that_adds_elements_shows_three_lines_of_context() {
     let body: Vec<&str> = h.lines().filter(|l| !l.starts_with("@@")).collect();
     let first_plus = body.iter().position(|l| l.starts_with('+')).unwrap();
     let last_plus = body.iter().rposition(|l| l.starts_with('+')).unwrap();
-    assert_eq!(first_plus, 3, "{h}");
-    assert_eq!(body.len() - 1 - last_plus, 3, "{h}");
+    assert_eq!(first_plus, 1, "{h}");
+    assert_eq!(body.len() - 1 - last_plus, 1, "{h}");
     assert!(body.iter().all(|l| !l.starts_with('-')), "{h}");
     assert!(h.contains("+      - text \"Item new\""), "{h}");
     assert!(!h.contains("Item 1\""), "far lines must not appear: {h}");

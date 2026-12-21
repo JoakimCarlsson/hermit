@@ -269,14 +269,25 @@ impl McpClient {
     ///
     /// Panics when the process cannot be started.
     pub fn spawn(args: &[String]) -> McpClient {
-        let mut child = Command::new(mcp_binary())
+        McpClient::spawn_command(&mcp_binary().display().to_string(), args)
+    }
+
+    /// Starts any stdio MCP server `program` with `args`, in the scratch
+    /// directory; its stderr is discarded.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the process cannot be started.
+    pub fn spawn_command(program: &str, args: &[String]) -> McpClient {
+        let mut child = Command::new(program)
             .args(args)
+            .current_dir(scratch_dir())
             .env("TMPDIR", short_tmp())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("start hermit-mcp");
+            .unwrap_or_else(|error| panic!("start {program}: {error}"));
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout");
         let (sender, lines) = mpsc::channel();
@@ -302,7 +313,8 @@ impl McpClient {
         stdin.flush().expect("flush");
     }
 
-    /// Sends a request and returns the full reply object.
+    /// Sends a request and returns the full reply object, skipping
+    /// notifications and anything else the server writes in between.
     ///
     /// # Panics
     ///
@@ -311,13 +323,18 @@ impl McpClient {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let line = self
-            .lines
-            .recv_timeout(REPLY_TIMEOUT)
-            .expect("reply from hermit-mcp");
-        let reply: Value = serde_json::from_str(&line).expect("reply is JSON");
-        assert_eq!(reply["id"], id, "reply id");
-        reply
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("reply from the MCP server");
+            if let Ok(reply) = serde_json::from_str::<Value>(&line)
+                && reply["id"] == id
+            {
+                return reply;
+            }
+        }
     }
 
     /// Sends a notification.

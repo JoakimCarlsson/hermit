@@ -256,7 +256,10 @@ async fn login_flow() {
     let ok = env.page.click(&submit).await.unwrap();
     let text = ok.render();
     assert!(text.contains("heading \"Welcome, alice\""), "{text}");
-    assert!(text.contains("heading \"Sign in\""), "{text}");
+    assert!(
+        text.contains("snapshot:") && !text.contains("heading \"Sign in\""),
+        "the new snapshot is shorter than the diff: {text}"
+    );
     env.close().await;
 }
 

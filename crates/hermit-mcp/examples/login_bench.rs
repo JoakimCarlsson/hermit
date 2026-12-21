@@ -4,15 +4,20 @@
 //! step by step with `diff: "none"`; (b) the size of the `tools/list` result
 //! of both tool profiles; (c) `navigate`, `grep` and `read` on two live pages;
 //! (d) the time from starting the server to the first tool result with a cold
-//! helper. Tokens follow the tool layer's estimate: UTF-8 bytes divided by 3,
-//! rounded up. Every number is the median of [`RUNS`] runs. The live part is
-//! skipped with a note when the pages cannot be reached. Run it with
-//! `make bench`.
+//! helper; (e) the same login step by step, the `tools/list` size and
+//! `navigate` plus a snapshot on the live pages through other browser MCP
+//! servers ([`Baseline`]), started with `npx` and driving `/usr/bin/chromium`
+//! (or `$HERMIT_TEST_BROWSER`), skipped with a note when `npx` is missing.
+//! Tokens follow the tool layer's estimate: UTF-8 bytes divided by 3,
+//! rounded up, for every server alike. Every number is the median of
+//! [`RUNS`] runs. The live part is skipped with a note when the pages cannot
+//! be reached. Run it with `make bench`.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
 
 use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{McpClient, ToolReply, base_url, helper_path, profile_path, scratch_dir};
@@ -65,7 +70,8 @@ struct Timed {
     ms: u128,
 }
 
-/// Live measurements of one page: `navigate`, `grep` of one link, `read` as markdown.
+/// Live measurements of one page: `navigate`, `grep` of one link, `read` as
+/// markdown and a full `snapshot`.
 #[derive(Debug, Clone, Copy, Default)]
 struct LivePage {
     /// The `navigate` call.
@@ -74,6 +80,8 @@ struct LivePage {
     grep: Timed,
     /// The `read` call.
     read: Timed,
+    /// The `snapshot` call.
+    snapshot: Timed,
 }
 
 /// Everything one run of the benchmark produced.
@@ -226,13 +234,14 @@ fn timed(client: &mut McpClient, name: &str, arguments: Value) -> Option<Timed> 
     })
 }
 
-/// Measures `navigate`, `grep` of one link and `read` as markdown on one live page.
+/// Measures `navigate`, `grep` of one link, `read` as markdown and `snapshot` on one live page.
 fn live_page(client: &mut McpClient, url: &str, pattern: &str) -> Option<LivePage> {
     reset(client);
     Some(LivePage {
         navigate: timed(client, "navigate", json!({"url": url}))?,
         grep: timed(client, "grep", json!({"pattern": pattern}))?,
         read: timed(client, "read", json!({"format": "markdown"}))?,
+        snapshot: timed(client, "snapshot", json!({}))?,
     })
 }
 
@@ -411,6 +420,327 @@ fn live_section(runs: &[RunResult], online: bool) -> String {
     out
 }
 
+/// A third-party browser MCP server measured on the same tasks as hermit.
+#[derive(Debug, Clone, Copy)]
+enum Baseline {
+    /// `@playwright/mcp`.
+    Playwright,
+    /// `chrome-devtools-mcp`.
+    DevTools,
+}
+
+/// Navigation and snapshot measurements of one baseline on one live page.
+#[derive(Debug, Clone, Copy, Default)]
+struct BaselinePage {
+    /// The navigate call.
+    navigate: Timed,
+    /// The snapshot call.
+    snapshot: Timed,
+}
+
+/// Everything one run of one baseline produced.
+#[derive(Debug, Clone)]
+struct BaselineRun {
+    /// Login step by step.
+    stepwise: Measure,
+    /// One entry per live page, `None` when the pages could not be used.
+    live: Option<Vec<BaselinePage>>,
+}
+
+impl Baseline {
+    /// Every baseline, in table order.
+    const ALL: [Baseline; 2] = [Baseline::Playwright, Baseline::DevTools];
+
+    /// Name and pinned version shown in the tables.
+    fn label(self) -> &'static str {
+        match self {
+            Baseline::Playwright => "playwright-mcp 0.0.88",
+            Baseline::DevTools => "chrome-devtools-mcp 1.17.0",
+        }
+    }
+
+    /// Starts the server with `npx`, headless, with a throwaway profile.
+    fn spawn(self) -> McpClient {
+        let browser =
+            std::env::var("HERMIT_TEST_BROWSER").unwrap_or_else(|_| "/usr/bin/chromium".into());
+        let output = scratch_dir().join("playwright-mcp");
+        let args: Vec<String> = match self {
+            Baseline::Playwright => vec![
+                "-y".into(),
+                "@playwright/mcp@0.0.88".into(),
+                "--headless".into(),
+                "--isolated".into(),
+                "--executable-path".into(),
+                browser,
+                "--output-dir".into(),
+                output.display().to_string(),
+            ],
+            Baseline::DevTools => vec![
+                "-y".into(),
+                "chrome-devtools-mcp@1.17.0".into(),
+                "--headless".into(),
+                "--isolated".into(),
+                "--no-usage-statistics".into(),
+                "--executablePath".into(),
+                browser,
+            ],
+        };
+        let mut client = McpClient::spawn_command("npx", &args);
+        client.initialize();
+        client
+    }
+
+    /// Name and arguments of the call that opens `url`.
+    fn navigate(self, url: &str) -> (&'static str, Value) {
+        match self {
+            Baseline::Playwright => ("browser_navigate", json!({"url": url})),
+            Baseline::DevTools => ("navigate_page", json!({"pageId": 1, "url": url})),
+        }
+    }
+
+    /// Name and arguments of the call that returns the accessibility snapshot.
+    fn snapshot(self) -> (&'static str, Value) {
+        match self {
+            Baseline::Playwright => ("browser_snapshot", json!({})),
+            Baseline::DevTools => ("take_snapshot", json!({"pageId": 1})),
+        }
+    }
+
+    /// Name and arguments of the call that types `text` into the element `target`.
+    fn fill(self, target: &str, text: &str) -> (&'static str, Value) {
+        match self {
+            Baseline::Playwright => ("browser_type", json!({"target": target, "text": text})),
+            Baseline::DevTools => ("fill", json!({"pageId": 1, "uid": target, "value": text})),
+        }
+    }
+
+    /// Name and arguments of the call that clicks the element `target`.
+    fn click(self, target: &str) -> (&'static str, Value) {
+        match self {
+            Baseline::Playwright => ("browser_click", json!({"target": target})),
+            Baseline::DevTools => ("click", json!({"pageId": 1, "uid": target})),
+        }
+    }
+
+    /// Finds the element id of the first snapshot line containing every needle.
+    fn find_target(self, text: &str, needles: &[&str]) -> Option<String> {
+        match self {
+            Baseline::Playwright => find_ref(text, needles),
+            Baseline::DevTools => {
+                let line = text
+                    .lines()
+                    .find(|line| needles.iter().all(|needle| line.contains(needle)))?;
+                let start = line.find("uid=")? + 4;
+                let id = line[start..].split_whitespace().next()?;
+                Some(id.to_string())
+            }
+        }
+    }
+
+    /// Makes one uncounted call, asserting it succeeded, and returns its text.
+    fn call(self, client: &mut McpClient, (name, arguments): (&str, Value)) -> String {
+        let reply = client.call_tool(name, arguments);
+        assert!(
+            !reply.is_error,
+            "{}: {name} failed: {}",
+            self.label(),
+            reply.text
+        );
+        reply.text
+    }
+
+    /// The login step by step, as an agent reading refs from the responses would do it.
+    fn login(self, client: &mut McpClient, url: &str) -> Measure {
+        self.call(client, self.navigate("about:blank"));
+        let started = Instant::now();
+        let mut meter = Meter {
+            client,
+            measure: Measure::default(),
+        };
+        let (name, arguments) = self.navigate(url);
+        let mut page = meter.call(name, arguments).text;
+        if self.find_target(&page, &["textbox", "Username"]).is_none() {
+            let (name, arguments) = self.snapshot();
+            page = meter.call(name, arguments).text;
+        }
+        let user = self
+            .find_target(&page, &["textbox", "Username"])
+            .expect("username ref");
+        let pass = self
+            .find_target(&page, &["textbox", "Password"])
+            .expect("password ref");
+        let submit = self
+            .find_target(&page, &["button", "Log in"])
+            .expect("submit ref");
+        for (target, text) in [(&user, "alice"), (&pass, "secret")] {
+            let (name, arguments) = self.fill(target, text);
+            meter.call(name, arguments);
+        }
+        let (name, arguments) = self.click(&submit);
+        if !meter.call(name, arguments).text.contains("Welcome, alice") {
+            let (name, arguments) = self.snapshot();
+            meter.call(name, arguments);
+        }
+        let mut measure = meter.measure;
+        measure.wall_ms = started.elapsed().as_millis();
+        let check = self.call(client, self.snapshot());
+        assert!(
+            check.contains("Welcome, alice"),
+            "{}: login did not succeed:\n{check}",
+            self.label()
+        );
+        measure
+    }
+
+    /// Makes one timed call, `None` when the tool reported an error.
+    fn timed(client: &mut McpClient, (name, arguments): (&str, Value)) -> Option<Timed> {
+        timed(client, name, arguments)
+    }
+
+    /// Measures navigate and snapshot on every live page, `None` when any fails.
+    fn live_pages(self, client: &mut McpClient) -> Option<Vec<BaselinePage>> {
+        SITES
+            .iter()
+            .map(|(_, url, _)| {
+                self.call(client, self.navigate("about:blank"));
+                Some(BaselinePage {
+                    navigate: Baseline::timed(client, self.navigate(url))?,
+                    snapshot: Baseline::timed(client, self.snapshot())?,
+                })
+            })
+            .collect()
+    }
+
+    /// One full run with a fresh server: the login, then the live pages.
+    fn one_run(self, with_live: bool) -> BaselineRun {
+        let mut client = self.spawn();
+        let url = format!("{}/login.html", base_url());
+        let stepwise = self.login(&mut client, &url);
+        let live = if with_live {
+            self.live_pages(&mut client)
+        } else {
+            None
+        };
+        client.finish();
+        BaselineRun { stepwise, live }
+    }
+
+    /// Size in bytes of the server's `tools/list` result.
+    fn definitions_bytes(self) -> usize {
+        let mut client = self.spawn();
+        let reply = client.request("tools/list", json!({}));
+        client.finish();
+        reply["result"].to_string().len()
+    }
+}
+
+/// Tells whether `npx` can be run, which the baselines need.
+fn npx_available() -> bool {
+    Command::new("npx")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Formats one row of the live comparison table.
+fn compare_live_row(page: &str, server: &str, navigate: Timed, snapshot: Timed) -> String {
+    format!(
+        "{page:<24}{server:<28}{:>9}{:>8}{:>10}{:>8}\n",
+        navigate.tokens, navigate.ms, snapshot.tokens, snapshot.ms
+    )
+}
+
+/// Builds the comparison section: hermit next to every baseline, or a note
+/// saying why the baselines were skipped.
+fn baseline_section(runs: &[RunResult], online: bool) -> String {
+    let mut out = String::from(
+        "comparison with other browser MCP servers (same steps, tokens = bytes / 3 for all)\n",
+    );
+    if !npx_available() {
+        out.push_str("skipped: npx is not installed\n");
+        return out;
+    }
+    let measured: Vec<(Baseline, Vec<BaselineRun>)> = Baseline::ALL
+        .iter()
+        .map(|&b| (b, (0..RUNS).map(|_| b.one_run(online)).collect()))
+        .collect();
+    out.push_str(&format!(
+        "login step by step\n{:<28}{:>7}{:>10}{:>12}{:>13}{:>14}\n",
+        "server", "calls", "wall_ms", "in_tokens", "out_tokens", "total_tokens"
+    ));
+    out.push_str(&login_row(
+        "hermit (B)",
+        &median_measure(&runs.iter().map(|r| r.stepwise).collect::<Vec<_>>()),
+    ));
+    out.push_str(&login_row(
+        "hermit (A, one run call)",
+        &median_measure(&runs.iter().map(|r| r.batched).collect::<Vec<_>>()),
+    ));
+    for (baseline, baseline_runs) in &measured {
+        out.push_str(&login_row(
+            baseline.label(),
+            &median_measure(&baseline_runs.iter().map(|r| r.stepwise).collect::<Vec<_>>()),
+        ));
+    }
+    out.push_str(&format!(
+        "\ntool definitions\n{:<28}{:>7}{:>10}\n",
+        "server", "bytes", "tokens"
+    ));
+    for (label, bytes) in [
+        ("hermit --tools full", definitions_bytes("full")),
+        ("hermit --tools run", definitions_bytes("run")),
+    ]
+    .into_iter()
+    .chain(
+        Baseline::ALL
+            .iter()
+            .map(|b| (b.label(), b.definitions_bytes())),
+    ) {
+        out.push_str(&format!("{label:<28}{bytes:>7}{:>10}\n", bytes.div_ceil(3)));
+    }
+    out.push_str(
+        "\nlive pages: navigate, then a full snapshot (tokens of the response, wall ms)\n",
+    );
+    let hermit_live: Vec<&Vec<LivePage>> = runs.iter().filter_map(|r| r.live.as_ref()).collect();
+    let complete = measured
+        .iter()
+        .all(|(_, r)| r.iter().all(|run| run.live.is_some()));
+    if !online || hermit_live.len() < runs.len() || !complete {
+        out.push_str("skipped: the live pages could not be reached (offline?)\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "{:<24}{:<28}{:>9}{:>8}{:>10}{:>8}\n",
+        "page", "server", "nav_tok", "nav_ms", "snap_tok", "snap_ms"
+    ));
+    for (index, (page, _, _)) in SITES.iter().enumerate() {
+        let pick = |f: &dyn Fn(&LivePage) -> Timed| {
+            median_timed(&hermit_live.iter().map(|p| f(&p[index])).collect::<Vec<_>>())
+        };
+        out.push_str(&compare_live_row(
+            page,
+            "hermit",
+            pick(&|p| p.navigate),
+            pick(&|p| p.snapshot),
+        ));
+        for (baseline, baseline_runs) in &measured {
+            let pages: Vec<&BaselinePage> = baseline_runs
+                .iter()
+                .filter_map(|r| r.live.as_ref().map(|l| &l[index]))
+                .collect();
+            out.push_str(&compare_live_row(
+                "",
+                baseline.label(),
+                median_timed(&pages.iter().map(|p| p.navigate).collect::<Vec<_>>()),
+                median_timed(&pages.iter().map(|p| p.snapshot).collect::<Vec<_>>()),
+            ));
+        }
+    }
+    out
+}
+
 /// Runs the benchmark, prints the table and writes it to `~/.cache/scratch/hermit/bench.txt`.
 fn main() {
     let reachable = online();
@@ -432,7 +762,10 @@ fn main() {
     table.push_str(&format!(
         "\nhelper cold start to first tool result (fresh profile): {cold} ms\n"
     ));
+    table.push('\n');
+    table.push_str(&baseline_section(&runs, reachable));
     print!("{table}");
+    let _ = std::fs::remove_dir_all(scratch_dir().join("playwright-mcp"));
     let path = scratch_dir().join("bench.txt");
     std::fs::write(&path, &table).expect("write benchmark table");
     println!("\nwritten to {}", path.display());

@@ -271,7 +271,7 @@ async fn navigate_snapshot_is_capped() {
 async fn diff_is_capped() {
     let env = Env::new().await;
     let tools = ToolSet::from_browser(env.browser.clone(), ToolOptions::default());
-    let page = "data:text/html,<body><button id=go onclick=\"for(let i=0;i<1500;i++){const b=document.createElement('button');b.textContent='added button '+i;document.body.appendChild(b)}\">Go</button></body>";
+    let page = "data:text/html,<body><button id=go onclick=\"for(let i=0;i<1500;i++){const b=document.createElement('button');b.textContent='added button '+i;document.body.appendChild(b)}\">Go</button><script>for(let i=0;i<2000;i++){const b=document.createElement('button');b.textContent='old button '+i;document.body.appendChild(b)}</script></body>";
     let nav = tools.call("navigate", json!({"url": page})).await.unwrap();
     let go = ref_in(&nav.text, "button \"Go\"");
     let r = tools.call("click", json!({"ref": go})).await.unwrap();
@@ -280,7 +280,7 @@ async fn diff_is_capped() {
     assert!(r.text.len() < 11_500, "{} bytes", r.text.len());
     assert!(r.text.contains("added button 0"), "{}", r.text);
     assert!(
-        r.text.contains("omitted; output stored as out-1"),
+        r.text.contains("omitted; output stored as out-"),
         "{}",
         r.text
     );
@@ -304,7 +304,7 @@ async fn diff_modes() {
     assert_eq!(inner.lines().count(), 2, "{inner}");
     assert!(body.starts_with("ok: navigated to "), "{body}");
     assert!(
-        body.contains("; +") && body.contains(" -0 lines; url: "),
+        body.contains("; +") && body.contains(" -0 lines") && !body.contains("url: "),
         "{body}"
     );
     let snap = tools.call("snapshot", json!({})).await.unwrap();

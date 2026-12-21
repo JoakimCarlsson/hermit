@@ -1,12 +1,12 @@
-//! Snapshot diffs: unified-diff-like hunks with three lines of context.
+//! Snapshot diffs: unified-diff-like hunks with one line of context.
 
 use serde::Deserialize;
 
 use crate::output::{DIFF_INLINE, OutputStore, SNAPSHOT_INLINE};
 use crate::snapshot::Rendered;
 
-/// Lines of context around each change.
-pub const CONTEXT: usize = 3;
+/// Lines of context around each structural change.
+pub const CONTEXT: usize = 1;
 
 /// Largest middle section (product of lengths) diffed exactly.
 const MAX_EXACT_CELLS: usize = 16_000_000;
@@ -217,10 +217,12 @@ pub fn hunks<S: AsRef<str>>(old: &[S], new: &[S], context: usize) -> String {
 /// The rule, in order:
 /// 1. different URL: [`Diff::Full`] with the whole new snapshot;
 /// 2. different layout signature (sequence of ref, role, frame, depth):
-///    [`Diff::Hunks`] of all changed lines;
+///    [`Diff::Hunks`] of all changed lines, or [`Diff::Full`] when the hunks
+///    would be at least as long as the new snapshot;
 /// 3. same signature: only the line of `target` (the control the action
-///    addressed) may be reported, when its text (value, checked state, name)
-///    changed; anything else, such as a ticking clock, is [`Diff::Unchanged`].
+///    addressed) may be reported, as its new line with a `+` prefix, when its
+///    text (value, checked state, name) changed; anything else, such as a
+///    ticking clock, is [`Diff::Unchanged`].
 pub fn compute(old: &Rendered, new: &Rendered, target: Option<u32>) -> Diff {
     if old.url != new.url {
         return Diff::Full(new.text());
@@ -229,27 +231,30 @@ pub fn compute(old: &Rendered, new: &Rendered, target: Option<u32>) -> Diff {
         let old_lines: Vec<&str> = old.lines.iter().map(|l| l.text.as_str()).collect();
         let new_lines: Vec<&str> = new.lines.iter().map(|l| l.text.as_str()).collect();
         let h = hunks(&old_lines, &new_lines, CONTEXT);
-        return if h.is_empty() {
-            Diff::Unchanged
-        } else {
+        if h.is_empty() {
+            return Diff::Unchanged;
+        }
+        let snapshot = new.text();
+        return if h.len() < snapshot.len() {
             Diff::Hunks(h)
+        } else {
+            Diff::Full(snapshot)
         };
     }
     let Some(target) = target else {
         return Diff::Unchanged;
     };
-    let old_lines: Vec<&str> = old.lines.iter().map(|l| l.text.as_str()).collect();
-    let merged: Vec<&str> = old
+    let changed: Vec<String> = old
         .lines
         .iter()
         .zip(&new.lines)
-        .map(|(o, n)| if o.ref_id == target { &n.text } else { &o.text }.as_str())
+        .filter(|(o, n)| o.ref_id == target && o.text != n.text)
+        .map(|(_, n)| format!("+{}", n.text))
         .collect();
-    let h = hunks(&old_lines, &merged, CONTEXT);
-    if h.is_empty() {
+    if changed.is_empty() {
         Diff::Unchanged
     } else {
-        Diff::Hunks(h)
+        Diff::Hunks(changed.join("\n"))
     }
 }
 
@@ -345,26 +350,44 @@ mod tests {
             Diff::Hunks(h) => {
                 assert!(h.contains("+- textbox [ref=e1] [value=\"ab\"]"));
                 assert!(!h.contains("t2"));
+                assert!(!h.contains("value=\"a\""));
             }
             other => panic!("unexpected {other:?}"),
         }
     }
 
-    /// A structural change reports hunks.
+    /// A structural change reports hunks, or the new snapshot when that is
+    /// no longer than the hunks.
     #[test]
     fn structure_change_reports() {
-        let a = rendered("u", &[(1, "button", "- button [ref=e1]")]);
+        let filler: Vec<(u32, &str, &str)> = (10..20)
+            .map(|n| (n, "button", "- button \"Filler\""))
+            .collect();
+        let a = rendered(
+            "u",
+            &[&[(1, "button", "- button [ref=e1]")], &filler[..]].concat(),
+        );
         let b = rendered(
             "u",
             &[
-                (1, "button", "- button [ref=e1]"),
-                (2, "text", "- text \"new\" [ref=e2]"),
-            ],
+                &[
+                    (1, "button", "- button [ref=e1]"),
+                    (2, "text", "- text \"new\" [ref=e2]"),
+                ],
+                &filler[..],
+            ]
+            .concat(),
         );
         match compute(&a, &b, None) {
             Diff::Hunks(h) => assert!(h.contains("+- text \"new\" [ref=e2]")),
             other => panic!("unexpected {other:?}"),
         }
+        let small_a = rendered("u", &[(1, "button", "- button [ref=e1]")]);
+        let small_b = rendered("u", &[(2, "text", "- text \"new\" [ref=e2]")]);
+        assert_eq!(
+            compute(&small_a, &small_b, None),
+            Diff::Full(small_b.text())
+        );
     }
 
     /// Summaries count added and removed lines of hunks, whole snapshots on
@@ -405,7 +428,7 @@ mod tests {
         assert_eq!(compute(&old, &clock, None), Diff::Unchanged);
         let announced = build("  - text \"Count 1\"", "  - text \"clock 1\"");
         match compute(&old, &announced, None) {
-            Diff::Hunks(h) => assert!(h.contains("+  - text \"Count 1\""), "{h}"),
+            Diff::Hunks(h) | Diff::Full(h) => assert!(h.contains("Count 1"), "{h}"),
             other => panic!("unexpected {other:?}"),
         }
     }
