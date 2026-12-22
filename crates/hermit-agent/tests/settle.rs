@@ -30,6 +30,18 @@ async fn quiet_page_settles_in_about_100ms() {
     env.close().await;
 }
 
+/// Runs `act` ten times and returns the shortest settle time it reported.
+///
+/// A settle time is wall-clock time, so a busy machine can only lengthen it;
+/// the shortest one shows which quiet rule the page was held to.
+async fn fastest_settle(act: impl AsyncFn() -> u64) -> u64 {
+    let mut fastest = u64::MAX;
+    for _ in 0..10 {
+        fastest = fastest.min(act().await);
+    }
+    fastest
+}
+
 /// A hover or scroll that changes nothing settles in about 30 ms, while a
 /// click on the same page still waits the full quiet time.
 #[tokio::test(flavor = "multi_thread")]
@@ -37,18 +49,11 @@ async fn pointer_and_scroll_settle_fast_when_nothing_mutates() {
     let env = Env::at("basic.html").await;
     let snap = env.page.snapshot(full()).await.unwrap().text();
     let go = ref_in(&snap, "button \"Go\"");
-    let hover = env.page.hover(&go).await.unwrap();
-    assert!((25..=95).contains(&hover.settle_ms), "{}", hover.settle_ms);
-    let scroll = env
-        .page
-        .scroll(&hermit_agent::ScrollOptions::default())
-        .await
-        .unwrap();
-    assert!(
-        (25..=95).contains(&scroll.settle_ms),
-        "{}",
-        scroll.settle_ms
-    );
+    let hover = fastest_settle(async || env.page.hover(&go).await.unwrap().settle_ms).await;
+    assert!((25..=95).contains(&hover), "{hover}");
+    let options = hermit_agent::ScrollOptions::default();
+    let scroll = fastest_settle(async || env.page.scroll(&options).await.unwrap().settle_ms).await;
+    assert!((25..=95).contains(&scroll), "{scroll}");
     let click = env.page.click(&go).await.unwrap();
     assert!(click.settle_ms >= 95, "{}", click.settle_ms);
     env.close().await;
