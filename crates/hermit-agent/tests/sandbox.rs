@@ -364,3 +364,66 @@ async fn script_api_answers_json_and_saves_recipes() {
     assert!(listed.text.contains("login-check"), "{}", listed.text);
     env.close().await;
 }
+
+/// Contexts of a script over a regular Chromium: several pages in one
+/// context share storage, each context has its own, a closed page rejects
+/// every method, and closing a context while others are made and closed
+/// concurrently leaves the browser alive.
+#[tokio::test(flavor = "multi_thread")]
+async fn contexts_open_several_pages_and_close_concurrently() {
+    let env = Env::new().await;
+    let script = format!(
+        r#"
+        const url = "{}";
+        const a = await browser.newContext();
+        const first = await a.newPage();
+        const second = await a.newPage();
+        await first.goto(url);
+        await second.goto(url);
+        await first.evaluate("localStorage.setItem('k', 'v')");
+        const shared = await second.evaluate("localStorage.getItem('k')");
+        const other = await browser.newContext();
+        const lone = await other.newPage();
+        await lone.goto(url);
+        const isolated = await lone.evaluate("localStorage.getItem('k')");
+        await second.close();
+        const rejected = await second.title().then(() => 'none', (e) => e.message);
+        const outcomes = await parallel([1, 2, 3, 4, 5, 6], async (n) => {{
+          const c = await browser.newContext();
+          const p = await c.newPage();
+          await p.goto(url);
+          const title = await p.title();
+          await c.close();
+          return title + n;
+        }}, 3);
+        await a.close();
+        await other.close();
+        return {{ shared, isolated, rejected, outcomes, alive: await page.evaluate("1 + 1") }};
+        "#,
+        env.url("login.html")
+    );
+    let options = RunOptions {
+        script: hermit_agent::ScriptOptions {
+            limit: 4,
+            ..hermit_agent::ScriptOptions::default()
+        },
+        ..RunOptions::default()
+    };
+    let out = run(&env.browser, &script, options).await.unwrap();
+    assert_eq!(out.error, None, "{:?}", out);
+    let value = out.value.clone().unwrap();
+    assert_eq!(value["shared"], "v", "{value}");
+    assert!(value["isolated"].is_null(), "{value}");
+    assert!(
+        value["rejected"]
+            .as_str()
+            .unwrap()
+            .contains("the page is closed"),
+        "{value}"
+    );
+    assert_eq!(value["alive"], 2, "{value}");
+    let outcomes = value["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 6, "{value}");
+    assert!(outcomes.iter().all(|o| o["ok"] == true), "{value}");
+    env.close().await;
+}

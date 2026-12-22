@@ -47,7 +47,7 @@
   const lastStatus = (line) => { const m = /->\s*(\S+)/.exec(line); return m ? m[1] : ''; };
   const handle = (tab, owner) => {
     const state = { closed: false };
-    const inv = (name, args) => {
+    const inv = async (name, args) => {
       if (state.closed) throw new Error(`${name}: the page is closed`);
       return invoke(name, args);
     };
@@ -124,13 +124,13 @@
     mark();
     const given = options && typeof options === 'object' ? options : {};
     const ready = invoke('context', { options: given }).then((r) => r.id);
-    ready.catch(() => {});
+    ready.catch(() => { });
     let closed = false;
     const methods = {
       newPage: async () => {
         const id = await ready;
         if (closed) throw new Error('newPage: the context is closed');
-        for (;;) {
+        for (; ;) {
           try {
             const r = await invoke('new_page', { context: id, tab: baseTab });
             return handle(r.page, id);
@@ -162,7 +162,7 @@
     parallelDepth += 1;
     try {
       await Promise.all(Array.from({ length: lanes }, async () => {
-        for (;;) {
+        for (; ;) {
           const index = next++;
           if (index >= list.length) return;
           try {

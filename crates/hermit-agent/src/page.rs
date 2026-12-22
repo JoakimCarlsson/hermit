@@ -793,6 +793,22 @@ impl Page {
         target: Option<u32>,
         kind: Option<SettleKind>,
     ) -> Result<Outcome> {
+        self.finish_many(mark, message, target.as_slice(), kind)
+            .await
+    }
+
+    /// Like [`Page::finish`] for an action that addressed several controls:
+    /// the value change of each of `targets` is reported.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub(crate) async fn finish_many(
+        &self,
+        mark: &Mark,
+        message: String,
+        targets: &[u32],
+        kind: Option<SettleKind>,
+    ) -> Result<Outcome> {
         if self.quick {
             if let Some(k) = kind {
                 self.defer_settle(k);
@@ -840,7 +856,7 @@ impl Page {
         let new = self.snapshot(opts).await?;
         let (diff, url_changed) = match &mark.last {
             None => (Diff::Full(new.text()), true),
-            Some(old) => (diff::compute(old, &new, target), old.url != new.url),
+            Some(old) => (diff::compute_many(old, &new, targets), old.url != new.url),
         };
         let diff = if self.diff == DiffMode::Summary {
             let old_lines = mark.last.as_ref().map_or(0, |o| o.lines.len());

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 use super::script::{Env, State};
 use crate::browser::Browser;
@@ -23,6 +23,10 @@ const MOST_SIDE: u64 = 10_000;
 
 /// How many contexts every run of this process made, which names their profiles.
 static CONTEXTS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Held while a window is opened, closed or disposed with its context: the
+/// browser crashes when one is closed while another is being made.
+static WINDOW_WORK: Mutex<()> = Mutex::const_new(());
 
 /// A screen a page emulates.
 #[derive(Clone, Debug, PartialEq)]
@@ -292,6 +296,7 @@ async fn open_and_setup(env: &Env, held: &Reservation, tab: Option<&str>) -> Res
 /// # Errors
 /// Why the host or the browser could not open it.
 async fn open_page(env: &Env, held: &Reservation, tab: Option<&str>) -> Result<String> {
+    let _window = WINDOW_WORK.lock().await;
     let base = env.browser.page(tab).await?;
     if let Some(host) = env.browser.host().cloned() {
         let base_id = base.id().to_string();
@@ -331,6 +336,7 @@ async fn open_page(env: &Env, held: &Reservation, tab: Option<&str>) -> Result<S
             json!({
                 "url": "about:blank",
                 "browserContextId": context,
+                "newWindow": true,
                 "width": size.0,
                 "height": size.1,
             }),
@@ -394,6 +400,7 @@ async fn emulate(page: &Page, wanted: &Wanted, locale: &str, timezone: &str) -> 
 /// Closes the page `id` a context made, through the host or by closing its
 /// target, and forgets it.
 async fn close_target(browser: &Browser, id: &str, shown: bool) {
+    let _window = WINDOW_WORK.lock().await;
     if let Some(host) = browser.host().cloned() {
         let owned = id.to_string();
         let _ = tokio::task::spawn_blocking(move || host.close_context_page(&owned, shown)).await;
@@ -444,6 +451,7 @@ pub(crate) async fn close_context(env: &Env, index: usize) {
     for page in &pages {
         close_target(&env.browser, page, shown).await;
     }
+    let _window = WINDOW_WORK.lock().await;
     if let (Some(context), Ok(base)) = (holder.get(), env.browser.active().await) {
         let _ = base
             .cdp()

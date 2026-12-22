@@ -169,11 +169,11 @@ fn value_text(value: &Value) -> String {
 }
 
 /// Fills in one field as `fill`, `select` or `check` would, by what it is,
-/// and says what was done.
+/// and says what was done and which control it was, when it has a ref.
 ///
 /// # Errors
 /// Fails when the element cannot be found or does not take the value.
-async fn fill_field(page: &Page, field: &Value) -> Result<String> {
+async fn fill_field(page: &Page, field: &Value) -> Result<(String, Option<u32>)> {
     let reference = reference_of(field);
     let selector = field.get("selector").and_then(Value::as_str);
     let target = page.resolve_target(reference.as_deref(), selector).await?;
@@ -212,7 +212,7 @@ async fn fill_field(page: &Page, field: &Value) -> Result<String> {
                 .await?
         }
     };
-    Ok(outcome.message)
+    Ok((outcome.message, target.number))
 }
 
 /// `fill_form`: fills in `fields` in order, each with a `ref` or `selector`
@@ -238,16 +238,13 @@ pub(crate) async fn fill_form(set: &ToolSet, args: &Value) -> Result<Body> {
     }
     let mark = page.mark();
     let mut lines: Vec<String> = Vec::new();
+    let mut targets: Vec<u32> = Vec::new();
     for (at, field) in fields.iter().enumerate() {
         let label = format!("field {}", at + 1);
         let before = if lines.is_empty() {
-            "None before it was filled.".to_string()
+            "Nothing before it was filled.".to_string()
         } else {
-            format!(
-                "The {} before it were filled: {}",
-                lines.len(),
-                lines.join("; ")
-            )
+            format!("Filled before it ({}): {}", lines.len(), lines.join("; "))
         };
         if !field.is_object() {
             return Err(Error::InvalidArgument(format!(
@@ -255,17 +252,24 @@ pub(crate) async fn fill_form(set: &ToolSet, args: &Value) -> Result<Body> {
             )));
         }
         match fill_field(&page, field).await {
-            Ok(done) => lines.push(format!("{label}: {done}")),
+            Ok((done, number)) => {
+                lines.push(format!("{label}: {done}"));
+                targets.extend(number);
+            }
             Err(error) => {
-                return Err(Error::Page(format!("{label} failed: {error}. {before}")));
+                let reason = error.to_string();
+                return Err(Error::Page(format!(
+                    "{label} failed: {}. {before}",
+                    reason.trim_end_matches('.')
+                )));
             }
         }
     }
     let outcome = page
-        .finish(
+        .finish_many(
             &mark,
             format!("Filled {} fields. {}", lines.len(), lines.join("; ")),
-            None,
+            &targets,
             Some(SettleKind::Action),
         )
         .await?;

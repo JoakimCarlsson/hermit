@@ -224,16 +224,21 @@ fn destination(
 }
 
 /// Waits until the page has loaded, or a state of the same document took the
-/// place of the one shown, or [`LOADING_MS`] passed.
-async fn arrival(mut events: Receiver<Event>, session: &str) {
+/// place of the one shown, or the main frame `frame` stopped loading (what a
+/// page restored from the back-forward cache does instead of firing a load
+/// event), or [`LOADING_MS`] passed.
+async fn arrival(mut events: Receiver<Event>, session: &str, frame: &str) {
     let wait = async {
         loop {
             match events.recv().await {
                 Ok(event) if event.session_id.as_deref() == Some(session) => {
-                    let done = matches!(
-                        event.method.as_str(),
-                        "Page.loadEventFired" | "Page.navigatedWithinDocument"
-                    );
+                    let done = match event.method.as_str() {
+                        "Page.loadEventFired" | "Page.navigatedWithinDocument" => true,
+                        "Page.frameStoppedLoading" => {
+                            event.params["frameId"].as_str() == Some(frame)
+                        }
+                        _ => false,
+                    };
                     if done {
                         break;
                     }
@@ -276,7 +281,7 @@ async fn travel(set: &ToolSet, args: &Value, step: i64) -> Result<Body> {
             format!("went {way} to {url}")
         }
     };
-    arrival(events, page.session()).await;
+    arrival(events, page.session(), page.id()).await;
     let outcome = page
         .finish(&mark, message, None, Some(SettleKind::Navigation))
         .await?;

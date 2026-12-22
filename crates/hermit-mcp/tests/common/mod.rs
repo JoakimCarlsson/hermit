@@ -6,9 +6,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -22,8 +22,33 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// How long a reply from the server may take.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Delay before the fixture server answers a request for a file whose name starts with `slow-`.
-const SLOW_DELAY: Duration = Duration::from_millis(2500);
+/// The longest a `slow-` request waits for the gate to open, so a test that
+/// forgets to open it cannot hang the server for good.
+const GATE_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Whether requests for `slow-` files may be answered; they wait while it is `false`.
+static SLOW_GATE: (Mutex<bool>, Condvar) = (Mutex::new(true), Condvar::new());
+
+/// Makes requests for `slow-` files wait until [`open_slow_gate`] is called.
+pub fn close_slow_gate() {
+    *SLOW_GATE.0.lock().expect("gate lock") = false;
+}
+
+/// Lets requests for `slow-` files, waiting or new, be answered.
+pub fn open_slow_gate() {
+    *SLOW_GATE.0.lock().expect("gate lock") = true;
+    SLOW_GATE.1.notify_all();
+}
+
+/// Blocks the calling server thread while the gate is closed, for at most
+/// [`GATE_PATIENCE`].
+fn wait_for_slow_gate() {
+    let guard = SLOW_GATE.0.lock().expect("gate lock");
+    let _ = SLOW_GATE
+        .1
+        .wait_timeout_while(guard, GATE_PATIENCE, |open| !*open)
+        .expect("gate wait");
+}
 
 /// Directory holding the fixtures.
 fn fixture_dir() -> PathBuf {
@@ -51,38 +76,85 @@ pub fn profile_path(label: &str) -> PathBuf {
     scratch_dir().join(format!("mcp-{label}-{}-{n}", std::process::id()))
 }
 
-/// Serves one HTTP connection from the fixture directory.
-fn serve(mut stream: TcpStream) {
-    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+/// Reads the request line and headers from `reader`, then the body the
+/// `Content-Length` header announces. Returns the method, the target and the
+/// body text.
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<(String, String, String)> {
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
-        return;
-    }
+    reader.read_line(&mut request_line).ok()?;
+    let mut length = 0usize;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) if line == "\r\n" || line == "\n" => break,
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
         }
     }
-    let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut body = vec![0u8; length];
+    std::io::Read::read_exact(reader, &mut body).ok()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    Some((method, target, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// Builds a response with `status` line text, `content_type` and `body`.
+fn respond(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend(body);
+    out
+}
+
+/// Serves one HTTP connection: files of the fixture directory (HTML unless
+/// the name ends in `.json`), `/echo` (answers the method and body as JSON),
+/// `/status-N` (answers status N) and `slow-` files once the gate is open.
+fn serve(mut stream: TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+    let Some((method, target, body)) = read_request(&mut reader) else {
+        return;
+    };
     let path = target.split(['?', '#']).next().unwrap_or("/");
     let name = path.trim_start_matches('/');
     if name.starts_with("slow-") {
-        std::thread::sleep(SLOW_DELAY);
+        wait_for_slow_gate();
     }
-    let response = match std::fs::read(fixture_dir().join(name)) {
-        Ok(body) if !name.contains("..") && !name.is_empty() => {
-            let mut out = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            out.extend(body);
-            out
+    let response = if name == "echo" {
+        let reply = json!({"method": method, "body": body});
+        respond("200 OK", "application/json", reply.to_string().as_bytes())
+    } else if let Some(code) = name
+        .strip_prefix("status-")
+        .and_then(|code| code.parse::<u16>().ok())
+    {
+        respond(
+            &format!("{code} Status"),
+            "text/plain",
+            format!("status {code}").as_bytes(),
+        )
+    } else {
+        match std::fs::read(fixture_dir().join(name)) {
+            Ok(body) if !name.contains("..") && !name.is_empty() => {
+                let kind = if name.ends_with(".json") {
+                    "application/json"
+                } else {
+                    "text/html; charset=utf-8"
+                };
+                respond("200 OK", kind, &body)
+            }
+            _ => {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
         }
-        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
     };
     let _ = stream.write_all(&response);
     let _ = stream.flush();
@@ -117,23 +189,45 @@ return await page.evaluate("document.querySelector('h1').textContent");"#
     )
 }
 
-/// Path of the hermit helper: `$HERMIT_HELPER`, or the helper of the
-/// workspace's `build/debug` in the platform's layout (`hermit`, `hermit.exe`
-/// or `hermit.app`).
+/// Path of the hermit helper: `$HERMIT_HELPER`, or the helper next to the
+/// `hermit-mcp` binary of the same build (`build/debug` or `build/release`),
+/// or else the one in the workspace's `build/debug`, in the platform's
+/// layout (`hermit`, `hermit.exe` or `hermit.app`).
 pub fn helper_path() -> PathBuf {
     if let Some(path) = std::env::var_os("HERMIT_HELPER") {
         return PathBuf::from(path);
     }
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/debug");
-    hermit_engine::launcher::helper_in(&dir).unwrap_or_else(|| dir.join("hermit"))
+    let beside = mcp_binary()
+        .parent()
+        .and_then(hermit_engine::launcher::helper_in);
+    beside.unwrap_or_else(|| {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/debug");
+        hermit_engine::launcher::helper_in(&dir).unwrap_or_else(|| dir.join("hermit"))
+    })
 }
 
-/// Path of the `hermit-mcp` binary: the one cargo built for tests, or `build/debug/hermit-mcp`.
+/// Absolute path of the fixture file `name`.
+pub fn fixture_file(name: &str) -> PathBuf {
+    fixture_dir().join(name)
+}
+
+/// Path of the `hermit-mcp` binary: the one cargo built for tests; for an
+/// example (which cargo gives no such variable), the one in the profile
+/// directory the example itself was built in; else `build/debug/hermit-mcp`.
 pub fn mcp_binary() -> PathBuf {
-    option_env!("CARGO_BIN_EXE_hermit-mcp").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/debug/hermit-mcp"),
-        PathBuf::from,
-    )
+    if let Some(path) = option_env!("CARGO_BIN_EXE_hermit-mcp") {
+        return PathBuf::from(path);
+    }
+    let name = format!("hermit-mcp{}", std::env::consts::EXE_SUFFIX);
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join(&name)))
+        .filter(|path| path.is_file());
+    sibling.unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/debug")
+            .join(&name)
+    })
 }
 
 /// Tells whether any process still has `needle` on its command line.

@@ -199,7 +199,8 @@ impl Page {
     }
 
     /// Removes the binding, the new-document script and the banner, ignoring
-    /// failures such as a tab that has gone.
+    /// failures such as a tab that has gone. The runtime domain stays enabled,
+    /// because the console view listens to it for the life of the page.
     async fn clear_handoff(&self, script: Option<&str>) {
         let _ = self
             .call("Runtime.removeBinding", json!({"name": BINDING}))
@@ -213,7 +214,6 @@ impl Page {
                 .await;
         }
         let _ = self.eval(REMOVE_JS).await;
-        let _ = self.call("Runtime.disable", json!({})).await;
     }
 
     /// Waits for the Done button's binding call carrying `nonce`.

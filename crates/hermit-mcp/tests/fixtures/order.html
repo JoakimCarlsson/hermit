@@ -1,0 +1,52 @@
+<!doctype html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>Order</title>
+</head>
+
+<body>
+  <main id="app">
+    <h1>New order</h1>
+    <form id="order">
+      <label for="name">Name</label><input id="name" type="text" autocomplete="off">
+      <label for="mail">Email</label><input id="mail" type="text" autocomplete="off">
+      <label for="size">Size</label><select id="size">
+        <option value="s">Small</option>
+        <option value="m">Medium</option>
+        <option value="l">Large</option>
+      </select>
+      <label><input id="news" type="checkbox"> Newsletter</label>
+      <label><input id="free" name="plan" type="radio" value="free"> Free plan</label>
+      <label><input id="pro" name="plan" type="radio" value="pro"> Pro plan</label>
+      <label for="file">Attachment</label><input id="file" type="file">
+      <button type="submit">Place order</button>
+    </form>
+    <p id="error" role="alert"></p>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    $('order').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const file = $('file').files[0];
+      const plan = document.querySelector('input[name=plan]:checked');
+      if (!$('name').value || !$('mail').value || !file || !plan) {
+        $('error').textContent = 'Incomplete order';
+        return;
+      }
+      const order = {
+        name: $('name').value,
+        mail: $('mail').value,
+        size: $('size').selectedOptions[0].textContent,
+        news: $('news').checked ? 'yes' : 'no',
+        plan: plan.value,
+        file: file.name,
+      };
+      localStorage.setItem('order', JSON.stringify(order));
+      $('app').innerHTML = '<h1>Order placed for ' + order.name + '</h1><p><a href="/receipt.html">Receipt</a></p>';
+    });
+  </script>
+</body>
+
+</html>
