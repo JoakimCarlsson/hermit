@@ -129,6 +129,20 @@ pub fn with_browser<R>(action: impl FnOnce(&Browser) -> R) -> Option<R> {
     browser.as_ref().map(action)
 }
 
+/// Runs `action` with every open browser: all windowless ones, or the single
+/// browser of window mode. Call on the UI thread.
+///
+/// The list is not borrowed while `action` runs, so `action` may trigger
+/// callbacks that open or close browsers.
+pub fn with_every_browser(action: impl Fn(&Browser)) {
+    let listed = BROWSERS.with(|list| list.borrow().clone());
+    if listed.is_empty() {
+        with_browser(action);
+    } else {
+        listed.iter().for_each(action);
+    }
+}
+
 /// Remembers the top-level window; call on the UI thread.
 pub fn set_window(window: Option<Window>) {
     WINDOW.with(|slot| *slot.borrow_mut() = window);

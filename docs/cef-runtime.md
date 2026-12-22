@@ -196,9 +196,9 @@ with `Target.closeTarget`) with the same view size as the first tab. So:
   in headless and offscreen mode only); against any other browser, or when no
   new target appears within 5 s, it falls back to `Target.createTarget`.
 * The helper tracks every windowless browser. The first one stays the one that
-  stdin messages (`navigate`, `resize`, input) and offscreen frames refer to;
-  when it closes the oldest remaining one takes over, and the helper exits when
-  the last one is closed.
+  stdin messages (`navigate`, input) and offscreen frames refer to; when it
+  closes the oldest remaining one takes over, and the helper exits when the
+  last one is closed. `resize` applies to every tab.
 * Window mode is unchanged: real windows, popups as windows.
 
 The integration test `crates/hermit-mcp/tests/windowless.rs` starts the real

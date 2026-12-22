@@ -73,18 +73,21 @@ fn key_event(key: &Key) -> KeyEvent {
     }
 }
 
-/// Applies a resize and tells the browser.
-fn resize(host: &BrowserHost, message: Resize) {
-    let state = state::shared();
-    if let Ok(mut view) = state.view.lock() {
+/// Applies a resize and tells every open browser, since all tabs share one view size.
+fn resize(message: &Resize) {
+    if let Ok(mut view) = state::shared().view.lock() {
         *view = ViewSize {
             width: message.width.max(1),
             height: message.height.max(1),
             scale: message.device_scale_factor,
         };
     }
-    host.notify_screen_info_changed();
-    host.was_resized();
+    state::with_every_browser(|browser| {
+        if let Some(host) = browser.host() {
+            host.notify_screen_info_changed();
+            host.was_resized();
+        }
+    });
 }
 
 /// Sends a pointer movement.
@@ -124,17 +127,18 @@ pub fn apply(message: HostMessage) {
     match message {
         HostMessage::Shutdown => state::request_shutdown("shutdown"),
         HostMessage::Navigate(message) => navigate(&message),
+        HostMessage::Resize(message) => resize(&message),
         other => {
             state::with_browser(|browser| {
                 let Some(host) = browser.host() else { return };
                 match other {
-                    HostMessage::Resize(message) => resize(&host, message),
                     HostMessage::MouseMove(message) => mouse_move(&host, message),
                     HostMessage::MouseButton(message) => mouse_button(&host, message),
                     HostMessage::MouseWheel(message) => mouse_wheel(&host, message),
                     HostMessage::Key(message) => host.send_key_event(Some(&key_event(&message))),
                     HostMessage::Focus(message) => host.set_focus(i32::from(message.focused)),
                     HostMessage::Navigate(_)
+                    | HostMessage::Resize(_)
                     | HostMessage::Shutdown
                     | HostMessage::AdblockAllowlist(_) => {}
                 }
