@@ -1580,7 +1580,8 @@ fn run_sandbox_page_functions() {
     let mut s = Sweep::start("sweep-run-page");
     let upload =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data.json");
-    let script = PAGE_FUNCTIONS_SCRIPT.replace("@UPLOAD@", &upload.display().to_string());
+    let quoted = serde_json::to_string(&upload.display().to_string()).expect("quote path");
+    let script = PAGE_FUNCTIONS_SCRIPT.replace("\"@UPLOAD@\"", &quoted);
     let report = s.report(json!({"script": script, "base_url": base_url()}));
     assert_eq!(report["ok"], true, "{report}");
     assert!(report["steps"].as_u64().unwrap_or(0) > 20, "{report}");
