@@ -73,8 +73,10 @@ const HUMAN_SCROLL_JS: &str = "async function() { this.scrollIntoView({ block: '
 const INTO_VIEW_JS: &str = "function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }";
 
 /// Scrolls an element's own content: `(direction, amount)`, a page-sized
-/// step (80 %) when the amount is `null`; says where it ended.
-const SCROLL_ELEMENT_JS: &str = "function(dir, amt) { const by = amt === null ? (dir === 'left' || dir === 'right' ? this.clientWidth : this.clientHeight) * 0.8 : amt; if (dir === 'top') this.scrollTo({ top: 0, behavior: 'instant' }); else if (dir === 'bottom') this.scrollTo({ top: this.scrollHeight, behavior: 'instant' }); else if (dir === 'up') this.scrollBy({ top: -by, behavior: 'instant' }); else if (dir === 'left') this.scrollBy({ left: -by, behavior: 'instant' }); else if (dir === 'right') this.scrollBy({ left: by, behavior: 'instant' }); else this.scrollBy({ top: by, behavior: 'instant' }); return 'scrolled ' + dir + ' to x=' + Math.round(this.scrollLeft) + ' y=' + Math.round(this.scrollTop) + ' of ' + (this.scrollHeight - this.clientHeight); }";
+/// step (80 %) when the amount is `null`; waits for two animation frames (at
+/// most 200 ms) so the page's `scroll` events have fired, then says where it
+/// ended.
+const SCROLL_ELEMENT_JS: &str = "async function(dir, amt) { const by = amt === null ? (dir === 'left' || dir === 'right' ? this.clientWidth : this.clientHeight) * 0.8 : amt; if (dir === 'top') this.scrollTo({ top: 0, behavior: 'instant' }); else if (dir === 'bottom') this.scrollTo({ top: this.scrollHeight, behavior: 'instant' }); else if (dir === 'up') this.scrollBy({ top: -by, behavior: 'instant' }); else if (dir === 'left') this.scrollBy({ left: -by, behavior: 'instant' }); else if (dir === 'right') this.scrollBy({ left: by, behavior: 'instant' }); else this.scrollBy({ top: by, behavior: 'instant' }); const frame = () => new Promise((r) => requestAnimationFrame(() => r())); await Promise.race([frame().then(frame), new Promise((r) => setTimeout(r, 200))]); return 'scrolled ' + dir + ' to x=' + Math.round(this.scrollLeft) + ' y=' + Math.round(this.scrollTop) + ' of ' + (this.scrollHeight - this.clientHeight); }";
 
 /// The page rectangle of an element as `[x, y, width, height]`.
 const RECT_JS: &str = "function() { const r = this.getBoundingClientRect(); return [r.x + window.scrollX, r.y + window.scrollY, r.width, r.height]; }";
