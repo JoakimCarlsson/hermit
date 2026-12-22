@@ -75,6 +75,12 @@ jobs:
       - run: cargo build --workspace --locked
       - if: runner.os == 'macOS'
         run: bash scripts/bundle-macos.sh build/debug "$(ls -d "$CEF_PATH"/*/cef_macos_* | tail -n1)"
+      - if: runner.os == 'Windows'
+        name: Put the CEF runtime next to the helper, which the build cache does not keep
+        run: |
+          cef="$(ls -d "$(cygpath -u "$CEF_PATH")"/*/cef_windows_* | tail -n1)"
+          cp "$cef"/*.{dll,pak,bin,dat,json} build/debug/
+          cp -r "$cef/locales" build/debug/
       - run: cargo test --workspace --locked --no-fail-fast
       - if: failure()
         name: Show the helper's Chromium logs
