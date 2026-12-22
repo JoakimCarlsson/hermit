@@ -204,6 +204,12 @@ impl Blocker {
             .and_then(|tabs| tabs.get(&tab).cloned())
     }
 
+    /// Reports whether tab `tab` shows a page the blocker works on: it has requested a top-level document that was not forgotten since.
+    #[must_use]
+    pub fn tracks(&self, tab: i32) -> bool {
+        self.tab(tab).is_some()
+    }
+
     /// Reports whether the page shown in `tab` is on an allowed site.
     #[must_use]
     pub fn is_allowed(&self, tab: i32) -> bool {

@@ -320,3 +320,110 @@ async fn large_result_is_stored_and_readable() {
     assert!(missing.is_err());
     env.close().await;
 }
+
+/// A script written against the browser helper's API goes to a page with a
+/// base address, checks, saves as a recipe and answers with JSON; the recipe
+/// runs again by name.
+#[tokio::test(flavor = "multi_thread")]
+async fn script_api_answers_json_and_saves_recipes() {
+    let env = Env::new().await;
+    let tools = ToolSet::from_browser(env.browser.clone(), ToolOptions::default());
+    let base = env.url("");
+    let script = "await page.goto('/login.html'); check('has form', (await page.url()).endsWith('/login.html'), 'url'); log('went'); return await page.title();";
+    let first = tools
+        .call(
+            "run",
+            serde_json::json!({"script": script, "base_url": base, "save": "Login Check"}),
+        )
+        .await
+        .unwrap();
+    let text = first
+        .text
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .unwrap()
+        .to_string();
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(
+        (answer["passed"].as_u64(), answer["failed"].as_u64()),
+        (Some(1), Some(0))
+    );
+    assert_eq!(answer["recipe"], "login-check");
+    assert_eq!(answer["logs"][0], "went");
+    assert!(answer["steps"].as_u64().unwrap() >= 2, "{answer}");
+    let again = tools
+        .call("run", serde_json::json!({"recipe": "login-check"}))
+        .await
+        .unwrap();
+    assert!(again.text.contains("\"ok\":true"), "{}", again.text);
+    let listed = tools
+        .call("run", serde_json::json!({"list": true}))
+        .await
+        .unwrap();
+    assert!(listed.text.contains("login-check"), "{}", listed.text);
+    env.close().await;
+}
+
+/// Contexts of a script over a regular Chromium: several pages in one
+/// context share storage, each context has its own, a closed page rejects
+/// every method, and closing a context while others are made and closed
+/// concurrently leaves the browser alive.
+#[tokio::test(flavor = "multi_thread")]
+async fn contexts_open_several_pages_and_close_concurrently() {
+    let env = Env::new().await;
+    let script = format!(
+        r#"
+        const url = "{}";
+        const a = await browser.newContext();
+        const first = await a.newPage();
+        const second = await a.newPage();
+        await first.goto(url);
+        await second.goto(url);
+        await first.evaluate("localStorage.setItem('k', 'v')");
+        const shared = await second.evaluate("localStorage.getItem('k')");
+        const other = await browser.newContext();
+        const lone = await other.newPage();
+        await lone.goto(url);
+        const isolated = await lone.evaluate("localStorage.getItem('k')");
+        await second.close();
+        const rejected = await second.title().then(() => 'none', (e) => e.message);
+        const outcomes = await parallel([1, 2, 3, 4, 5, 6], async (n) => {{
+          const c = await browser.newContext();
+          const p = await c.newPage();
+          await p.goto(url);
+          const title = await p.title();
+          await c.close();
+          return title + n;
+        }}, 3);
+        await a.close();
+        await other.close();
+        return {{ shared, isolated, rejected, outcomes, alive: await page.evaluate("1 + 1") }};
+        "#,
+        env.url("login.html")
+    );
+    let options = RunOptions {
+        script: hermit_agent::ScriptOptions {
+            limit: 4,
+            ..hermit_agent::ScriptOptions::default()
+        },
+        ..RunOptions::default()
+    };
+    let out = run(&env.browser, &script, options).await.unwrap();
+    assert_eq!(out.error, None, "{:?}", out);
+    let value = out.value.clone().unwrap();
+    assert_eq!(value["shared"], "v", "{value}");
+    assert!(value["isolated"].is_null(), "{value}");
+    assert!(
+        value["rejected"]
+            .as_str()
+            .unwrap()
+            .contains("the page is closed"),
+        "{value}"
+    );
+    assert_eq!(value["alive"], 2, "{value}");
+    let outcomes = value["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 6, "{value}");
+    assert!(outcomes.iter().all(|o| o["ok"] == true), "{value}");
+    env.close().await;
+}

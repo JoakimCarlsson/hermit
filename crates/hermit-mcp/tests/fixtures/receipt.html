@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>Receipt</title>
+</head>
+
+<body>
+  <main>
+    <h1>Receipt</h1>
+    <p id="receipt" role="status">No order</p>
+    <ul id="lines"></ul>
+  </main>
+  <script>
+    const order = JSON.parse(localStorage.getItem('order') || 'null');
+    if (order) {
+      document.getElementById('receipt').textContent = 'Receipt: ' + order.name + ', ' + order.size + ', newsletter ' + order.news + ', ' + order.plan + ' plan, ' + order.file;
+      for (const key of Object.keys(order)) {
+        const li = document.createElement('li');
+        li.textContent = key + ': ' + order[key];
+        document.getElementById('lines').appendChild(li);
+      }
+    }
+  </script>
+</body>
+
+</html>

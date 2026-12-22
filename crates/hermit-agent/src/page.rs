@@ -15,6 +15,7 @@ use crate::cdp::{Cdp, Event, lock};
 use crate::diff::{self, Diff, DiffMode};
 use crate::downloads::Downloads;
 use crate::error::{Error, Result};
+use crate::ext::{PageExt, Shared};
 use crate::output::OutputStore;
 use crate::refs::{NodeKey, RefEntry, RefTable, format_ref, parse_ref};
 use crate::settle::{INSTALL_JS, SettleKind, Settled};
@@ -118,12 +119,12 @@ impl Outcome {
         self.render_with(self.diff.render_capped(store))
     }
 
-    /// Joins the message, url (unless the message already ends with it),
+    /// Joins the message, url (unless the message already holds it),
     /// dialog lines and an already rendered diff. A summary diff makes the
     /// whole response one line.
     fn render_with(&self, diff: String) -> String {
         let mut parts = vec![format!("ok: {}", self.message)];
-        if self.url_changed && !self.message.ends_with(&self.url) {
+        if self.url_changed && !self.message.contains(&self.url) {
             parts.push(format!("url: {}", self.url));
         }
         parts.extend(self.dialogs.iter().map(Dialog::line));
@@ -170,6 +171,9 @@ pub(crate) struct PageState {
     pub dialogs: Vec<Dialog>,
     /// Dialog policy.
     pub policy: DialogPolicy,
+    /// Where the pointer last was, in viewport coordinates; human-like
+    /// moves glide from here.
+    pub pointer: Option<(f64, f64)>,
 }
 
 impl Default for PageState {
@@ -184,6 +188,7 @@ impl Default for PageState {
             },
             dialogs: Vec::new(),
             policy: DialogPolicy::default(),
+            pointer: None,
         }
     }
 }
@@ -206,6 +211,10 @@ pub(crate) struct PageInner {
     pub pending: Mutex<Option<(SettleKind, Instant)>>,
     /// Download bookkeeping shared with the browser.
     pub downloads: Arc<Downloads>,
+    /// What the connection's pages and tool calls share.
+    pub shared: Arc<Shared>,
+    /// What the tool families remember about the page.
+    pub ext: PageExt,
 }
 
 /// Handle to one tab. Cheap to clone.
@@ -271,7 +280,7 @@ impl PageInner {
     async fn on_event(&self, ev: &Event) {
         let main_frame = ev.params["frameId"].as_str() == Some(self.target_id.as_str());
         match ev.method.as_str() {
-            "Page.javascriptDialogOpening" => {
+            "Page.javascriptDialogOpening" if !self.shared.hosted => {
                 let kind = ev.params["type"].as_str().unwrap_or("alert").to_string();
                 let message = ev.params["message"].as_str().unwrap_or("").to_string();
                 let default = ev.params["defaultPrompt"].as_str().unwrap_or("");
@@ -305,6 +314,16 @@ impl PageInner {
 }
 
 impl Page {
+    /// What the tool families remember about the page.
+    pub(crate) fn ext(&self) -> &PageExt {
+        &self.inner.ext
+    }
+
+    /// What the connection's pages and tool calls share.
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.inner.shared
+    }
+
     /// The browser connection, for sending raw CDP commands with
     /// [`Page::session`] and reading events through `Cdp::subscribe`.
     pub fn cdp(&self) -> &Cdp {
@@ -325,6 +344,7 @@ impl Page {
         cdp: &Cdp,
         target_id: &str,
         downloads: Arc<Downloads>,
+        shared: Arc<Shared>,
     ) -> Result<Page> {
         let attached = cdp
             .send(
@@ -346,6 +366,8 @@ impl Page {
             loading_changed: Notify::new(),
             pending: Mutex::new(None),
             downloads,
+            shared,
+            ext: PageExt::default(),
         });
         let mut rx = cdp.subscribe();
         let weak = Arc::downgrade(&inner);
@@ -385,6 +407,7 @@ impl Page {
             ),
         )?;
         page.eval(INSTALL_JS).await?;
+        crate::ext::start(&page).await;
         Ok(page)
     }
 
@@ -770,6 +793,22 @@ impl Page {
         target: Option<u32>,
         kind: Option<SettleKind>,
     ) -> Result<Outcome> {
+        self.finish_many(mark, message, target.as_slice(), kind)
+            .await
+    }
+
+    /// Like [`Page::finish`] for an action that addressed several controls:
+    /// the value change of each of `targets` is reported.
+    ///
+    /// # Errors
+    /// Propagates CDP errors.
+    pub(crate) async fn finish_many(
+        &self,
+        mark: &Mark,
+        message: String,
+        targets: &[u32],
+        kind: Option<SettleKind>,
+    ) -> Result<Outcome> {
         if self.quick {
             if let Some(k) = kind {
                 self.defer_settle(k);
@@ -817,7 +856,7 @@ impl Page {
         let new = self.snapshot(opts).await?;
         let (diff, url_changed) = match &mark.last {
             None => (Diff::Full(new.text()), true),
-            Some(old) => (diff::compute(old, &new, target), old.url != new.url),
+            Some(old) => (diff::compute_many(old, &new, targets), old.url != new.url),
         };
         let diff = if self.diff == DiffMode::Summary {
             let old_lines = mark.last.as_ref().map_or(0, |o| o.lines.len());

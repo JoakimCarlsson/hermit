@@ -164,32 +164,43 @@ takes `diff` (`full`, `summary` or `none`).
 | `snapshot` | `interactive?` (default true), `max_depth?` |
 | `grep` | `pattern`, `over?` (`snapshot` or `text`), `limit?` |
 | `read` | `format?` (`text`, `markdown`, `links`), `selector?`, `max_chars?` |
-| `evaluate` | `js` |
+| `evaluate` | `js` (or `expression`) |
 | `navigate` | `url` |
-| `click` | `ref`, or `x` and `y` |
-| `hover` | `ref` |
-| `type` | `text`, `ref?` |
-| `fill` | `ref`, `text` |
-| `select` | `ref`, `value` |
-| `check` | `ref`, `checked?` |
-| `press` | `key`, `modifiers?[]`, `ref?` |
-| `scroll` | `ref?`, `direction?`, `amount?` |
+| `click` | `ref` / `selector`, or `x` and `y`; `human?` |
+| `hover` | `ref` / `selector`, or `x` and `y` |
+| `type` | `text`, `ref?` / `selector?`, `submit?`, `delay_ms?` |
+| `fill` | `ref` / `selector`, `text` |
+| `select` | `ref` / `selector`, `value` |
+| `check` | `ref` / `selector`, `checked?` |
+| `press` | `key`, `modifiers?[]`, `ref?` / `selector?` |
+| `scroll` | `ref?` / `selector?`, `direction?`, `amount?` |
 | `drag` | `from`, `to` |
-| `upload` | `ref`, `paths[]` |
+| `upload` | `ref` / `selector`, `paths[]` |
 | `wait_for` | `text?` / `selector?` / `ref?`, `gone?`, `timeout_ms?` |
 | `handoff` | `reason`, `text?` / `selector?` / `ref?`, `gone?`, `timeout_ms?` (ask a person; see [agent.md](agent.md#human-hand-off)) |
 | `tab_open` | `url?` |
 | `tab_close` | `id` |
 | `tab_list` | `all?` |
 | `tab_adopt` | `id` |
-| `screenshot` | `full_page?` |
+| `screenshot` | `full_page?`, `ref?` / `selector?` |
 | `pdf` | `path?` |
-| `run` | `script`, `timeout_ms?` (a whole task in one call) |
+| `run` | `script`, `recipe?`, `save?`, `list?`, `base_url?`, `human?`, `limit?`, `record?`, `format?`, `timeout_ms?` (a whole task in one call) |
 | `read_output` | `id`, `offset?`, `limit?` |
+| `console` | `level?`, `since?`, `clear?` |
+| `network` | `filter?`, `type?`, `request?`, `wait_for?`, `timeout_ms?`, `clear?` |
+| `resize` | `width?`, `height?`, `reset?` |
+| `emulate` | `device?`, `width?`, `height?`, `device_scale_factor?`, `mobile?`, `user_agent?`, `reset?` |
+| `back`, `forward`, `reload` | none |
+| `cdp` | `method`, `params?` |
+| `highlight` | `ref?` / `selector?`, `label?`, `duration_ms?` |
+| `bounding_box` | `ref?` / `selector?` |
+| `fill_form` | `fields[]` |
+| `handle_dialog` | `accept`, `prompt_text?` |
+| `record` | `action?`, `folder?` |
 
 ### Tool profiles
 
-`--tools full` (the default) lists all 25 tools; `--tools run` lists
+`--tools full` (the default) lists all 38 tools; `--tools run` lists
 `run` and `read_output` only. The sizes of the two `tools/list` results are in
 the [benchmark](#benchmark). A model that works through `run` scripts needs
 nothing else: every tool is also a method of `page` in the sandbox, and the
@@ -334,11 +345,26 @@ value is the median of the 3 runs; the table is printed and written to
   waits for the welcome heading and returns its text; **B** one call per action
   (`navigate`, `fill`, `fill`, `click`) with the default diffs; **C** one call
   per action with `diff: "none"`, which needs a `snapshot` for the refs and a
-  `grep` to confirm the result. *in* tokens are the tool name plus serialized
-  arguments of each call, *out* the response texts; both modes are verified
-  outside the measurement.
+  `grep` to confirm the result; **R** the saved recipe of A, run by name.
+  *in* tokens are the tool name plus serialized arguments of each call, *out*
+  the response texts; every mode is verified outside the measurement.
+* **Order task** (`order.html`: text fields, a select, a checkbox, a radio
+  group and a file upload; submitting opens `receipt.html` in a second tab):
+  **A** one `run` call, **B** one call per action, **C** `fill_form` for the
+  fields with `diff: "none"`, **R** a saved recipe. The end state (the receipt
+  text) is asserted outside the measured window. The upload file is a copy of
+  `note.txt` in the scratch directory, the one place all three servers under
+  comparison may read.
 * **Tool definitions**: the size of the whole `tools/list` result under
-  `--tools full` and `--tools run`.
+  `--tools full` and `--tools run`, split into the original 16 tools and the
+  newer 22, and the eight largest definitions of `--tools full` with their
+  share.
+* **Newer tools**: one call each of `console`, `network` (list, a status
+  filter, one request), `back`, `reload`, `forward`, `emulate` and a click on a
+  download link, on local fixtures.
+* **Session recording**: login B with the `record` tool off and on, and the
+  cost of `record` start and stop. The recorded steps are asserted outside the
+  measurement.
 * **Live pages**: `navigate`, `grep` of one link (`login` on Hacker News,
   `Cargo` on the Wikipedia article) and `read` as markdown, response tokens
   and wall milliseconds, from a blank page. Responses are capped inline (see
@@ -347,38 +373,95 @@ value is the median of the 3 runs; the table is printed and written to
   replaced by a note and the rest still runs.
 * **Cold start**: from spawning `hermit-mcp` with a fresh profile to the first
   tool result (`tab_list`), including `initialize` and starting the helper.
+* **Comparison**: the login steps, the order task, the newer tools that have
+  an equivalent, the definitions and the live pages through playwright-mcp and
+  chrome-devtools-mcp (started with `npx`), with the same token estimate.
 
-Result on the development machine (debug build, busy machine, live pages as
-of 2026-12-19):
+Every optional section runs under a guard: when one fails it prints a note
+and the rest still runs, and a baseline that cannot start is printed as
+`skipped` with the reason.
+
+Result on the development machine, 2026-12-21 (debug build, busy machine, live
+pages of that day):
 
 ```
 login task (local fixture)
 mode                          calls   wall_ms   in_tokens   out_tokens  total_tokens
-A: one run call                   1       357         161           44           205
-B: step by step                   4       481          45          351           396
-C: step by step, diff none        6       489          77          117           194
+A: one run call                   1       505         161           78           239
+B: step by step                   4       451          45          299           344
+C: step by step, diff none        6       454          77          329           406
+R: saved recipe                   1       454           9           89            98
+
+order task (local fixture: text fields, select, checkbox, radio, upload, receipt in a second tab)
+mode                          calls   wall_ms   in_tokens   out_tokens  total_tokens
+A: one run call                   1      1071         355          112           467
+B: step by step                  10      1056         141          825           966
+C: fill_form, diff none           8       644         182          594           776
+R: saved recipe                   1      1050           9          107           116
 
 tool definitions (tools/list result, tokens = bytes / 3)
-profile                       bytes    tokens
---tools full                   6113      2038
---tools run                    1484       495
+profile                       tools  bytes    tokens
+--tools full                     38  21769      7257
+--tools run                       2   2923       975
+  the original tools of it       16   5708      1903
+  the newer tools of it          22  16012      5338
+
+largest tool definitions of --tools full (each tool's own JSON)
+tool                          bytes    tokens   share
+network                        2514       838   11.6%
+cdp                            1685       562    7.8%
+emulate                        1659       553    7.6%
+console                        1300       434    6.0%
+record                         1141       381    5.3%
+fill_form                       961       321    4.4%
+run                             905       302    4.2%
+highlight                       761       254    3.5%
+
+newer tools, one call each (local fixtures; tokens of the answer, wall ms)
+tool                          calls   wall_ms   in_tokens   out_tokens  total_tokens
+console, all levels               1         2           3          253           256
+console, level error              1         1           8          149           157
+network, list                     1         1           3          127           130
+network, filter 4xx               1         0           8           69            77
+network, one request              1         0           7          328           335
+back                              1       129           2          329           331
+reload                            1       135           3           57            60
+forward                           1       125           3           96            99
+emulate, device iphone-se         1        10          10          197           207
+emulate, reset                    1         2           7           34            41
+click on a download link          1       210           8           72            80
+
+session recording (login B with the record tool off and on)
+case                          calls   wall_ms   in_tokens   out_tokens  total_tokens
+login B, recording off            4       452          45          299           344
+login B, recording on             4       806          45          299           344
+record start + stop               2         2          42          789           831
 
 live pages (tokens of the response, wall ms)
 page                       nav_tok  nav_ms  grep_tok grep_ms  read_tok read_ms
-news.ycombinator.com          3600    1108        13      52      5039       5
-en.wikipedia.org Rust         5090    1424       291     743      5020      34
+news.ycombinator.com          3419    1245        48      39      5055       6
+en.wikipedia.org Rust         5123    1735       325     579      5054      34
 
-helper cold start to first tool result (fresh profile): 137 ms
+helper cold start to first tool result (fresh profile): 151 ms
 ```
 
-Reading the table: batching saves calls and about half of the tokens, because
-the step-by-step responses repeat page structure while the script travels
-once; `diff: "none"` spends one extra `snapshot` to cut the per-action
-responses to a line each. The `run` profile lists the same tools in about a
-quarter of the tokens. Live-page times are dominated by the page itself
-(navigation waits for the load event, then settles); `grep` and `read` work on
-the loaded page. The machine was loaded and the pages change, so absolute
-values vary between runs.
+The comparison tables of the same run are in the [README](../README.md#benchmark).
+A release build run the same day gave identical token columns; its wall
+milliseconds were lower where hermit works (order B 1000, login recording on
+765, Wikipedia `navigate` 1072, helper cold start 141 ms).
+
+Reading the table: batching saves calls and tokens. The login as one `run`
+call costs 239 tokens against 344 step by step, and the 10-step order form
+467 against 966; a saved recipe replays either for about 100 tokens because
+only its name travels. `fill_form` cuts the order task from 10 calls to 8 and
+966 tokens to 776. The definitions grew: `--tools full` went from 2307 to 7257
+tokens (38 tools instead of 25), because the newer tools carry rich schemas,
+and `network`, `cdp` and `emulate` alone are 27% of it; `--tools run` is 975
+tokens, about an eighth of the full listing. Recording does not change tokens
+and added about 350 ms to the four login calls here (screenshot per step).
+Live-page times are dominated by the page itself (navigation waits for the
+load event, then settles). The machine was loaded and the pages change, so
+absolute values vary between runs.
 
 ## Tests
 
@@ -393,12 +476,15 @@ tests that spawn the real binary:
   (`build/debug/hermit`, or `$HERMIT_HELPER`; `make test` builds it first);
   plus a screenshot, a tool error, a browser that cannot be reached, pipelined
   calls and the `--tools` listings.
-* `tests/sweep.rs`: a correctness sweep of every tool through MCP with the
-  real helper on `tests/fixtures/sweep.html`: click by ref and by coordinates,
-  type, fill, select, check, press, hover, drag, upload, scroll, `wait_for`,
-  `grep`, `read`, `evaluate`, `screenshot`, `pdf`, a download, tabs, `run`,
+* `tests/sweep.rs`: a correctness sweep of every one of the 38 tools through
+  MCP with the real helper on `tests/fixtures/sweep.html`, `tools.html` and
+  `tools2.html`: actions by ref, selector and coordinates, `fill_form`,
+  `back`/`forward`/`reload` history, `console`, `network`, `resize`, `emulate`,
+  `cdp`, `highlight`, `bounding_box`, `handle_dialog`, `record`, `handoff`,
+  `wait_for`, `grep`, `read`, `evaluate`, `screenshot`, `pdf`, downloads, tabs,
+  `run` (options, recipes, every sandbox page, network and context function),
   `read_output`, the three diff modes, inline caps with their overflow ids,
-  and a slow page that is still loading.
+  error paths, and a slow page held open by a gate that is still loading.
 * Recording and replay are tested in `hermit-agent` (`tests/record.rs`): the
   files of a short session, password redaction, recording off, a failing
   recording directory and the replay page.

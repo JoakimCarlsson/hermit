@@ -471,28 +471,39 @@ tool accepts an optional `tab` (tab id); every action tool an optional `diff`.
 | `snapshot` | `interactive?` (default true), `max_depth?` |
 | `grep` | `pattern`, `over?` (`snapshot`\|`text`), `limit?` |
 | `read` | `format?` (`text`\|`markdown`\|`links`), `selector?`, `max_chars?` |
-| `evaluate` | `js` |
+| `evaluate` | `js` (or its alias `expression`) |
 | `navigate` | `url` |
-| `click` | `ref?` or `x`, `y` |
-| `hover` | `ref` |
-| `type` | `text`, `ref?` |
-| `fill` | `ref`, `text` |
-| `select` | `ref`, `value` |
-| `check` | `ref`, `checked?` (default true) |
-| `press` | `key`, `modifiers?[]`, `ref?` |
-| `scroll` | `ref?`, `direction?`, `amount?` |
-| `drag` | `from`, `to` |
-| `upload` | `ref`, `paths[]` |
+| `click` | `ref?` or `selector?` or `x`, `y`; `human?` (glide the pointer, smooth scroll, linger) |
+| `hover` | `ref?` or `selector?` or `x`, `y` |
+| `type` | `text`, `ref?` / `selector?`, `submit?` (press Enter after), `delay_ms?` (0..1000, key by key) |
+| `fill` | `ref?` / `selector?`, `text` |
+| `select` | `ref?` / `selector?`, `value` |
+| `check` | `ref?` / `selector?`, `checked?` (default true) |
+| `press` | `key`, `modifiers?[]`, `ref?` / `selector?` |
+| `scroll` | `ref?` / `selector?`, `direction?` (`up`\|`down`\|`left`\|`right`\|`top`\|`bottom`), `amount?` |
+| `drag` | `from`, `to` (each a ref or `{ref\|selector\|x,y}`) |
+| `upload` | `ref?` / `selector?`, `paths[]` |
 | `wait_for` | `text?` / `selector?` / `ref?` (exactly one), `gone?`, `timeout_ms?` |
 | `handoff` | `reason`, `text?` / `selector?` / `ref?` + `gone?` (completion condition), `timeout_ms?` (default 300000, max 600000) |
 | `tab_open` | `url?` |
 | `tab_close` | `id` |
 | `tab_list` | `all?` (also the tabs of the user and other sessions, marked `~`) |
 | `tab_adopt` | `id` (take over an existing tab and make it active) |
-| `screenshot` | `full_page?` (the response carries PNG bytes) |
+| `screenshot` | `full_page?`, `ref?` / `selector?` (one element; not both with `full_page`); the response carries PNG bytes |
 | `pdf` | `path?` |
-| `run` | `script`, `timeout_ms?` |
+| `run` | `script?`, `recipe?`, `save?`, `list?`, `base_url?`, `human?`, `limit?` (context pages, max 8), `record?`, `format?` (`text`\|`json`), `timeout_ms?` (idle, default 30000) |
 | `read_output` | `id`, `offset?`, `limit?` |
+| `console` | `level?`, `since?`, `clear?` |
+| `network` | `filter?`, `type?`, `request?`, `wait_for?`, `timeout_ms?`, `clear?` |
+| `resize` | `width?`, `height?`, `reset?` |
+| `emulate` | `device?`, `width?`, `height?`, `device_scale_factor?`, `mobile?`, `user_agent?`, `reset?` |
+| `back`, `forward`, `reload` | none (`diff?`, `tab?`) |
+| `cdp` | `method`, `params?` (allowlisted CDP commands only) |
+| `highlight` | `ref?` / `selector?`, `label?`, `duration_ms?` (200 to 10000, default 2000) |
+| `bounding_box` | `ref?` / `selector?` |
+| `fill_form` | `fields[]` (each `{ref\|selector, value}`; string, option or boolean), stops at the first failure; the diff covers the whole form |
+| `handle_dialog` | `accept`, `prompt_text?` |
+| `record` | `action?` (`start`\|`stop`\|`status`), `folder?` |
 
 A `Browser` owns the tabs its own connection created (`tab_open`, the
 sandbox's `browser.open`, the blank tab made when a tool needs a tab and none
@@ -507,16 +518,14 @@ every other tab alone; `hermit-mcp` calls it when a session ends.
 
 ### Profiles
 
-`Profile::Full` lists all 25 tools with the shortest descriptions that say what
-they do; properties carry no description when the name says it (`ref`, `tab`),
-and `diff`, `over`, `format` and `direction` are enums. Estimated size of the
+`Profile::Full` lists all 38 tools (the 16 original ones, the 22 newer ones from `ext`) with short descriptions; properties carry no description when the name says it (`ref`, `tab`), and `diff`, `over`, `format` and `direction` are enums. Estimated size of the
 listing (JSON bytes / 3, `cargo run -p hermit-agent --example bench -- defs`):
 
 | Listing | Before | Now |
 | --- | --- | --- |
-| the 16 original tools | 4 905 B, ~1 635 tokens | 4 272 B, ~1 424 tokens (with `diff` on 11 of them) |
-| all tools (25) | 8 240 B, ~2 746 tokens (old style) | 6 911 B, ~2 303 tokens |
-| `run` + `read_output` | 770 B, ~256 tokens (names only) | 1 794 B, ~598 tokens (complete reference) |
+| the 16 original tools | 4 272 B, ~1 424 tokens | 5 725 B, ~1 908 tokens |
+| all tools | 6 911 B, ~2 303 tokens (25 tools) | 21 759 B, ~7 253 tokens (38 tools) |
+| `run` + `read_output` | 1 794 B, ~598 tokens | 2 913 B, ~971 tokens |
 
 `Profile::Run` lists only `run` and `read_output`. The `run` description is a
 complete reference of the sandbox (actions, reads, tabs, `log`, errors, the

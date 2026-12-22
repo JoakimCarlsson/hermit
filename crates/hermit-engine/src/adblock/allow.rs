@@ -23,6 +23,18 @@ pub fn host_of(url: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// Reports whether `host`, as [`host_of`] gives it, is this machine: `localhost`, a name under `.localhost`, or a loopback or unspecified address. Developers run the sites they build there, so the blocker leaves them alone.
+#[must_use]
+pub fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host.strip_prefix("127.").is_some_and(|rest| {
+            rest.split('.').count() == 3 && rest.split('.').all(|part| part.parse::<u8>().is_ok())
+        })
+}
+
 /// Normalises one allowlist entry: a bare host, a `*.host` wildcard or a URL
 /// all become a lower-case host. Returns `None` for an empty entry.
 #[must_use]
@@ -89,6 +101,29 @@ impl AllowList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Loopback hosts are told from others.
+    #[test]
+    fn loopback_hosts_are_found() {
+        for host in [
+            "localhost",
+            "a.localhost",
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "0.0.0.0",
+        ] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in [
+            "example.com",
+            "127.0.0.1.example.com",
+            "128.0.0.1",
+            "localhost.example",
+        ] {
+            assert!(!is_loopback(host), "{host}");
+        }
+    }
 
     /// Hosts are extracted from URLs of every common shape.
     #[test]

@@ -4,7 +4,7 @@ mod adblock;
 mod app;
 mod fetch;
 mod filter;
-mod handlers;
+pub(crate) mod handlers;
 mod input;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -13,7 +13,7 @@ mod process;
 mod scan;
 mod state;
 mod storage;
-mod ui;
+pub(crate) mod ui;
 mod views;
 
 use std::fs;

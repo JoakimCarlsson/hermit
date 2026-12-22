@@ -1,8 +1,14 @@
-//! Stable element refs (`e1`, `e2`, ...) keyed on document, frame and DOM node.
+//! Stable element refs (`e1`, `e2`, ...) keyed on document, frame and DOM node,
+//! the lenient spellings callers give them, and the one resolver that turns a
+//! ref or a CSS selector into a live element.
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+
 use crate::error::{Error, Result};
+use crate::page::Page;
 
 /// Identity of a DOM node: loader (document), frame and backend node id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -115,7 +121,7 @@ pub fn format_ref(n: u32) -> String {
     format!("e{n}")
 }
 
-/// Parses `e12`, `@e12` or `[ref=e12]` into `12`.
+/// Parses `e12`, `12`, `@e12` or `[ref=e12]` into `12`.
 ///
 /// # Errors
 /// Returns [`Error::BadRef`] when the text is not a ref.
@@ -125,12 +131,130 @@ pub fn parse_ref(text: &str) -> Result<u32> {
     let t = t.strip_suffix(']').unwrap_or(t);
     let t = t.strip_prefix("ref=").unwrap_or(t);
     let t = t.strip_prefix('@').unwrap_or(t);
-    let digits = t
-        .strip_prefix('e')
-        .ok_or_else(|| Error::BadRef(text.to_string()))?;
+    let digits = t.strip_prefix('e').unwrap_or(t);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::BadRef(text.to_string()));
+    }
     digits
         .parse::<u32>()
         .map_err(|_| Error::BadRef(text.to_string()))
+}
+
+/// A string, or a whole number written as its decimal text; nothing for any
+/// other value. Tab ids and refs both arrive in either form.
+pub(crate) fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => n.as_i64().map(|n| n.to_string()),
+        _ => None,
+    }
+}
+
+/// A ref argument as the text [`parse_ref`] reads: an integer `5` becomes
+/// `e5`; a string is kept as given.
+pub(crate) fn ref_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(format_ref),
+        other => text_of(other),
+    }
+}
+
+/// Serde helper for an optional ref that may be written as an integer, `5`,
+/// `"5"` or `"e5"`.
+///
+/// # Errors
+/// Fails when the value is neither a string nor a non-negative integer.
+pub(crate) fn de_ref<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => ref_text(&v)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("ref must be an integer or a string")),
+    }
+}
+
+/// Serde helper for an optional tab id written as a string or an integer.
+///
+/// # Errors
+/// Fails when the value is neither a string nor an integer.
+pub(crate) fn de_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => text_of(&v)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("expected a string or an integer")),
+    }
+}
+
+/// A live element an action works on, found by ref or by selector.
+pub(crate) struct Target {
+    /// Ref number, when the element was named by a ref.
+    pub number: Option<u32>,
+    /// Remote object id of the element.
+    pub object: String,
+    /// How to call the element in messages: its ref, or the selector given.
+    pub label: String,
+}
+
+impl Page {
+    /// Finds the element an action names: the element of `reference` (as
+    /// [`Page::resolve`] does, recovering stale refs) or, without one, the
+    /// first element matching the CSS `selector` of the main frame. A ref wins
+    /// when both are given.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when neither is given or the selector is
+    /// invalid, [`Error::NotFound`] when nothing matches it, and the errors of
+    /// [`Page::resolve`] for refs.
+    pub(crate) async fn resolve_target(
+        &self,
+        reference: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<Target> {
+        if let Some(r) = reference.filter(|r| !r.trim().is_empty()) {
+            let (n, object) = self.resolve(r).await?;
+            return Ok(Target {
+                number: Some(n),
+                object,
+                label: format_ref(n),
+            });
+        }
+        let Some(css) = selector.filter(|s| !s.trim().is_empty()) else {
+            return Err(Error::InvalidArgument(
+                "name an element with ref or selector".into(),
+            ));
+        };
+        let found = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": format!("document.querySelector({})", json!(css))}),
+            )
+            .await?;
+        if let Some(details) = found.get("exceptionDetails") {
+            let why = details["exception"]["description"]
+                .as_str()
+                .or_else(|| details["text"].as_str())
+                .unwrap_or("it failed");
+            return Err(Error::InvalidArgument(format!("selector {css:?}: {why}")));
+        }
+        match found["result"]["objectId"].as_str() {
+            Some(object) => Ok(Target {
+                number: None,
+                object: object.to_string(),
+                label: css.to_string(),
+            }),
+            None => Err(Error::NotFound(format!("no element matches {css:?}"))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -191,7 +315,19 @@ mod tests {
         assert_eq!(parse_ref("e12").unwrap(), 12);
         assert_eq!(parse_ref("@e3").unwrap(), 3);
         assert_eq!(parse_ref("[ref=e7]").unwrap(), 7);
-        assert!(parse_ref("12").is_err());
+        assert_eq!(parse_ref("12").unwrap(), 12);
+        assert!(parse_ref("e").is_err());
+        assert!(parse_ref("-1").is_err());
         assert!(parse_ref("ex").is_err());
+    }
+
+    /// Integers, numeric strings and `eN` strings all become refs.
+    #[test]
+    fn ref_spellings() {
+        assert_eq!(ref_text(&json!(5)).as_deref(), Some("e5"));
+        assert_eq!(ref_text(&json!("5")).as_deref(), Some("5"));
+        assert_eq!(ref_text(&json!("e5")).as_deref(), Some("e5"));
+        assert_eq!(ref_text(&json!(-1)), None);
+        assert_eq!(text_of(&json!(3)).as_deref(), Some("3"));
     }
 }

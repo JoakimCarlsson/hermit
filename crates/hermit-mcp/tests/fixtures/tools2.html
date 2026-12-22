@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>Tools two</title>
+</head>
+
+<body>
+  <main>
+    <h1>Second page</h1>
+    <p id="loads" role="status">Loads: ?</p>
+    <a href="/tools.html">Back to tools</a>
+  </main>
+  <script>
+    const count = Number(sessionStorage.getItem('loads') || 0) + 1;
+    sessionStorage.setItem('loads', String(count));
+    document.getElementById('loads').textContent = 'Loads: ' + count;
+  </script>
+</body>
+
+</html>

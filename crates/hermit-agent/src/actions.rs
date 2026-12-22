@@ -6,13 +6,16 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::cdp::lock;
 use crate::error::{Error, Result};
+use crate::input::{HUMAN_STEPS, glide_path, unit};
 use crate::keys::{self, Chord, parse_chord};
 use crate::page::{Outcome, Page};
-use crate::refs::format_ref;
+use crate::refs::{Target, de_ref};
 use crate::settle::SettleKind;
 
 /// Longest wait for a page load event after `Page.navigate`.
@@ -50,6 +53,36 @@ const SELECT_JS: &str = "function(want) { let sel = this; if (sel.tagName === 'O
 /// `"later"` or `"timeout"`, settled by a `MutationObserver` and a 250 ms
 /// safety timer.
 const WAIT_JS: &str = "(mode, arg, gone, timeout) => new Promise(resolve => { const holds = () => mode === 'text' ? (document.body ? document.body.innerText : '').includes(arg) : !!document.querySelector(arg); const done = () => holds() !== gone; if (done()) return resolve('now'); let obs = null, tick = 0, t = 0; const finish = v => { obs.disconnect(); clearInterval(tick); clearTimeout(t); resolve(v); }; const check = () => { if (done()) finish('later'); }; obs = new MutationObserver(check); obs.observe(document, { subtree: true, childList: true, characterData: true, attributes: true }); tick = setInterval(check, 250); t = setTimeout(() => finish('timeout'), timeout); })";
+
+/// Longest pause between typed keys, in milliseconds.
+const MAX_TYPE_DELAY_MS: u64 = 1000;
+
+/// Tallest page capture, in CSS pixels.
+const MOST_PICTURE_HEIGHT: f64 = 16_000.0;
+
+/// The scroll directions.
+const DIRECTIONS: [&str; 6] = ["up", "down", "left", "right", "top", "bottom"];
+
+/// Says what kind of control an element is when it takes no typing.
+const KIND_JS: &str = "function() { return this.tagName === 'SELECT' ? 'list' : (this.type === 'checkbox' || this.type === 'radio') ? 'box' : ''; }";
+
+/// Brings an element into view and waits for the scroll to stop.
+const HUMAN_SCROLL_JS: &str = "async function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' }); let last = null; for (let i = 0; i < 40; i += 1) { await new Promise((r) => setTimeout(r, 50)); const now = window.scrollY + ':' + window.scrollX; if (now === last) break; last = now; } }";
+
+/// Brings an element to the middle of the view at once.
+const INTO_VIEW_JS: &str = "function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }";
+
+/// Scrolls an element's own content: `(direction, amount)`, a page-sized
+/// step (80 %) when the amount is `null`; when the offset moved, waits (at
+/// most 500 ms) for the element's `scroll` event so the page's handlers have
+/// run, then says where it ended.
+const SCROLL_ELEMENT_JS: &str = "async function(dir, amt) { const scrolled = new Promise((r) => { this.addEventListener('scroll', () => r(), { once: true }); setTimeout(r, 500); }); const before = this.scrollLeft + ':' + this.scrollTop; const by = amt === null ? (dir === 'left' || dir === 'right' ? this.clientWidth : this.clientHeight) * 0.8 : amt; if (dir === 'top') this.scrollTo({ top: 0, behavior: 'instant' }); else if (dir === 'bottom') this.scrollTo({ top: this.scrollHeight, behavior: 'instant' }); else if (dir === 'up') this.scrollBy({ top: -by, behavior: 'instant' }); else if (dir === 'left') this.scrollBy({ left: -by, behavior: 'instant' }); else if (dir === 'right') this.scrollBy({ left: by, behavior: 'instant' }); else this.scrollBy({ top: by, behavior: 'instant' }); if (this.scrollLeft + ':' + this.scrollTop !== before) await scrolled; return 'scrolled ' + dir + ' to x=' + Math.round(this.scrollLeft) + ' y=' + Math.round(this.scrollTop) + ' of ' + (this.scrollHeight - this.clientHeight); }";
+
+/// The page rectangle of an element as `[x, y, width, height]`.
+const RECT_JS: &str = "function() { const r = this.getBoundingClientRect(); return [r.x + window.scrollX, r.y + window.scrollY, r.width, r.height]; }";
+
+/// Says what is at a point: a tag, an id and the start of its text.
+const DESCRIBE_JS: &str = r#"(x, y) => { const el = document.elementFromPoint(x, y); if (!el) return 'nothing'; const text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 50); return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (text ? ' "' + text + '"' : ''); }"#;
 
 /// Options of [`Page::scroll`].
 #[derive(Clone, Debug, Default)]
@@ -97,6 +130,69 @@ impl WaitOptions {
     }
 }
 
+/// Where a pointer action goes: an element named by `ref` (an integer or
+/// text such as `e5`) or by CSS `selector`, or the viewport point `x`, `y`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Spot {
+    /// Element ref.
+    #[serde(rename = "ref", default, deserialize_with = "de_ref")]
+    pub reference: Option<String>,
+    /// CSS selector of the first matching element.
+    #[serde(default)]
+    pub selector: Option<String>,
+    /// Viewport x, with `y`.
+    #[serde(default)]
+    pub x: Option<f64>,
+    /// Viewport y.
+    #[serde(default)]
+    pub y: Option<f64>,
+}
+
+impl Spot {
+    /// A spot naming the element of `reference`.
+    pub fn element(reference: &str) -> Spot {
+        Spot {
+            reference: Some(reference.to_string()),
+            ..Spot::default()
+        }
+    }
+
+    /// Whether a ref or a selector is given.
+    pub(crate) fn names_element(&self) -> bool {
+        let given = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+        given(&self.reference) || given(&self.selector)
+    }
+
+    /// The point, when both coordinates are given.
+    pub(crate) fn point(&self) -> Option<(f64, f64)> {
+        Some((self.x?, self.y?))
+    }
+}
+
+/// A [`Spot`] found on the page: where to point, and the element behind it.
+pub(crate) struct Located {
+    /// Viewport x.
+    pub x: f64,
+    /// Viewport y.
+    pub y: f64,
+    /// The element, when the spot named one.
+    pub target: Option<Target>,
+}
+
+/// How [`Page::type_into`] types.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TypeOptions {
+    /// Press Enter after the text.
+    pub submit: bool,
+    /// Milliseconds between keys; 0 sends the keys back to back.
+    pub delay_ms: u64,
+}
+
+/// Pauses the task for `ms` milliseconds.
+async fn pause(ms: f64) {
+    tokio::time::sleep(Duration::from_millis(ms.max(0.0) as u64)).await;
+}
+
 /// Interval between `wait_for` condition checks, in milliseconds.
 const WAIT_POLL_MS: u64 = 20;
 
@@ -132,9 +228,10 @@ impl Page {
             };
             let _ = tokio::time::timeout(LOAD_TIMEOUT, wait).await;
         }
+        let arrival = self.arrival(url).await;
         self.finish(
             &mark,
-            format!("navigated to {url}"),
+            format!("navigated to {url}{arrival}"),
             None,
             Some(SettleKind::Navigation),
         )
@@ -181,7 +278,7 @@ impl Page {
         }
     }
 
-    /// Dispatches one mouse event.
+    /// Dispatches one mouse event and remembers where the pointer is.
     pub(crate) async fn mouse(&self, kind: &str, x: f64, y: f64, pressed: bool) -> Result<()> {
         self.call(
             "Input.dispatchMouseEvent",
@@ -195,7 +292,87 @@ impl Page {
             }),
         )
         .await?;
+        self.set_pointer(x, y);
         Ok(())
+    }
+
+    /// Where the pointer last was on this page, in viewport coordinates.
+    pub(crate) fn pointer(&self) -> Option<(f64, f64)> {
+        lock(&self.inner.state).pointer
+    }
+
+    /// Remembers that the pointer is at `x`, `y`.
+    pub(crate) fn set_pointer(&self, x: f64, y: f64) {
+        lock(&self.inner.state).pointer = Some((x, y));
+    }
+
+    /// Moves the pointer to `x`, `y` along an eased path with short pauses,
+    /// from where it last was, as a hand on a mouse would.
+    async fn glide_to(&self, x: f64, y: f64) -> Result<()> {
+        let from = self.pointer().unwrap_or((x - 120.0, y + 80.0));
+        for (px, py) in glide_path(from, (x, y), HUMAN_STEPS) {
+            self.mouse("mouseMoved", px, py, false).await?;
+            pause(10.0 + unit() * 14.0).await;
+        }
+        Ok(())
+    }
+
+    /// Presses and releases the left button at `x`, `y`. When `human` the
+    /// pointer first glides there and the steps linger as a person's would.
+    async fn press_at(&self, x: f64, y: f64, human: bool) -> Result<()> {
+        if !human {
+            tokio::try_join!(
+                self.mouse("mouseMoved", x, y, false),
+                self.mouse("mousePressed", x, y, true),
+                self.mouse("mouseReleased", x, y, false),
+            )?;
+            return Ok(());
+        }
+        self.glide_to(x, y).await?;
+        self.mouse("mouseMoved", x, y, false).await?;
+        pause(60.0 + unit() * 80.0).await;
+        self.mouse("mousePressed", x, y, true).await?;
+        pause(50.0 + unit() * 60.0).await;
+        self.mouse("mouseReleased", x, y, false).await
+    }
+
+    /// What is at the point `x`, `y`: a tag, an id and the start of its text.
+    pub(crate) async fn describe_at(&self, x: f64, y: f64) -> String {
+        let script = format!("({DESCRIBE_JS})({x}, {y})");
+        match self.eval(&script).await {
+            Ok(Value::String(s)) => s,
+            _ => "unknown".to_string(),
+        }
+    }
+
+    /// Finds the viewport point a [`Spot`] means: the centre of its element,
+    /// scrolled into view (smoothly when `human`), or its own point.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when the spot names nothing, and the errors
+    /// of [`Page::resolve_target`] and [`Page::center_of`].
+    pub(crate) async fn locate(&self, spot: &Spot, human: bool) -> Result<Located> {
+        if spot.names_element() {
+            let target = self
+                .resolve_target(spot.reference.as_deref(), spot.selector.as_deref())
+                .await?;
+            if human {
+                self.call_on(&target.object, HUMAN_SCROLL_JS, vec![])
+                    .await?;
+            }
+            let (x, y) = self.center_of(&target.object).await?;
+            return Ok(Located {
+                x,
+                y,
+                target: Some(target),
+            });
+        }
+        match spot.point() {
+            Some((x, y)) => Ok(Located { x, y, target: None }),
+            None => Err(Error::InvalidArgument(
+                "name an element with ref or selector, or give both x and y".into(),
+            )),
+        }
     }
 
     /// Clicks the element `reference` with real mouse events at the centre
@@ -205,18 +382,33 @@ impl Page {
     /// Fails with [`Error::StaleRef`] or [`Error::BadRef`] for unusable refs
     /// and [`Error::Page`] when the element has no box.
     pub async fn click(&self, reference: &str) -> Result<Outcome> {
+        self.click_spot(&Spot::element(reference), false).await
+    }
+
+    /// Clicks the element or point of `spot`. With `human` the page is
+    /// scrolled smoothly, the pointer glides there and lingers before the
+    /// press.
+    ///
+    /// # Errors
+    /// As [`Page::click`], plus [`Error::InvalidArgument`] for a spot that
+    /// names nothing.
+    pub async fn click_spot(&self, spot: &Spot, human: bool) -> Result<Outcome> {
         let mark = self.mark();
-        let (n, object) = self.resolve(reference).await?;
-        let (x, y) = self.center_of(&object).await?;
-        tokio::try_join!(
-            self.mouse("mouseMoved", x, y, false),
-            self.mouse("mousePressed", x, y, true),
-            self.mouse("mouseReleased", x, y, false),
-        )?;
+        let at = self.locate(spot, human).await?;
+        let message = match &at.target {
+            Some(target) => format!("clicked {}", target.label),
+            None => format!(
+                "clicked at ({}, {}) on {}",
+                at.x,
+                at.y,
+                self.describe_at(at.x, at.y).await
+            ),
+        };
+        self.press_at(at.x, at.y, human).await?;
         self.finish(
             &mark,
-            format!("clicked {}", format_ref(n)),
-            Some(n),
+            message,
+            at.target.and_then(|t| t.number),
             Some(SettleKind::Action),
         )
         .await
@@ -227,14 +419,30 @@ impl Page {
     /// # Errors
     /// Same as [`Page::click`].
     pub async fn hover(&self, reference: &str) -> Result<Outcome> {
+        self.hover_spot(&Spot::element(reference)).await
+    }
+
+    /// Moves the pointer over the element or point of `spot`.
+    ///
+    /// # Errors
+    /// Same as [`Page::click_spot`].
+    pub async fn hover_spot(&self, spot: &Spot) -> Result<Outcome> {
         let mark = self.mark();
-        let (n, object) = self.resolve(reference).await?;
-        let (x, y) = self.center_of(&object).await?;
-        self.mouse("mouseMoved", x, y, false).await?;
+        let at = self.locate(spot, false).await?;
+        self.mouse("mouseMoved", at.x, at.y, false).await?;
+        let message = match &at.target {
+            Some(target) => format!("hovered {}", target.label),
+            None => format!(
+                "hovered at ({}, {}) over {}",
+                at.x,
+                at.y,
+                self.describe_at(at.x, at.y).await
+            ),
+        };
         self.finish(
             &mark,
-            format!("hovered {}", format_ref(n)),
-            Some(n),
+            message,
+            at.target.and_then(|t| t.number),
             Some(SettleKind::Light),
         )
         .await
@@ -295,11 +503,23 @@ impl Page {
         self.dispatch_keys(Self::chord_events(chord).into()).await
     }
 
-    /// Focuses the element of `reference` and returns its ref number.
-    pub(crate) async fn focus_ref(&self, reference: &str) -> Result<u32> {
-        let (n, object) = self.resolve(reference).await?;
-        self.call_on(&object, FOCUS_JS, vec![]).await?;
-        Ok(n)
+    /// Focuses the element named by `reference` or `selector`, if either is
+    /// given, with the caret at the end of its content.
+    ///
+    /// # Errors
+    /// The errors of [`Page::resolve_target`].
+    pub(crate) async fn focus_named(
+        &self,
+        reference: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<Option<Target>> {
+        let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+        if !given(reference) && !given(selector) {
+            return Ok(None);
+        }
+        let target = self.resolve_target(reference, selector).await?;
+        self.call_on(&target.object, FOCUS_JS, vec![]).await?;
+        Ok(Some(target))
     }
 
     /// Types `text` key by key (all events are queued back to back and their
@@ -312,11 +532,43 @@ impl Page {
     /// # Errors
     /// Fails for unusable refs or when key events are rejected.
     pub async fn type_text(&self, reference: Option<&str>, text: &str) -> Result<Outcome> {
+        self.type_into(reference, None, text, TypeOptions::default())
+            .await
+    }
+
+    /// Types like [`Page::type_text`], with the field also nameable by a CSS
+    /// `selector`. Lists and checkable boxes are refused. With
+    /// `options.delay_ms` each key is sent on its own, press and release, with
+    /// about that long a pause between keys; with `options.submit` Enter is
+    /// pressed afterwards.
+    ///
+    /// # Errors
+    /// As [`Page::type_text`], plus [`Error::Page`] for a list or a box and the
+    /// errors of [`Page::resolve_target`].
+    pub async fn type_into(
+        &self,
+        reference: Option<&str>,
+        selector: Option<&str>,
+        text: &str,
+        options: TypeOptions,
+    ) -> Result<Outcome> {
         let mark = self.mark();
-        let target = match reference {
-            Some(r) => Some(self.focus_ref(r).await?),
-            None => None,
+        let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+        let target = if given(reference) || given(selector) {
+            let target = self.resolve_target(reference, selector).await?;
+            let kind = self.call_on(&target.object, KIND_JS, vec![]).await?;
+            if let Some(kind) = kind.as_str().filter(|k| !k.is_empty()) {
+                return Err(Error::Page(format!(
+                    "{} is a {kind}, which cannot be typed in; use select for a list and click or check for a box",
+                    target.label
+                )));
+            }
+            self.call_on(&target.object, FOCUS_JS, vec![]).await?;
+            Some(target)
+        } else {
+            None
         };
+        let delay = options.delay_ms.min(MAX_TYPE_DELAY_MS);
         let mut chords: HashMap<char, Chord> = HashMap::new();
         let mut batch: Vec<Value> = Vec::new();
         let mut multiline: Option<bool> = None;
@@ -350,13 +602,30 @@ impl Page {
                 }
             };
             batch.extend(Self::chord_events(chord));
+            if delay > 0 {
+                self.dispatch_keys(std::mem::take(&mut batch)).await?;
+                pause(delay as f64 * (0.67 + unit() * 0.66)).await;
+            }
         }
         self.dispatch_keys(batch).await?;
-        let what = target.map_or("focused element".to_string(), format_ref);
+        if options.submit {
+            self.send_chord(&parse_chord("Enter", &[])?).await?;
+        }
+        let what = target
+            .as_ref()
+            .map_or("focused element".to_string(), |t| t.label.clone());
+        let submitted = if options.submit {
+            " and pressed Enter"
+        } else {
+            ""
+        };
         self.finish(
             &mark,
-            format!("typed {} chars into {what}", text.chars().count()),
-            target,
+            format!(
+                "typed {} chars into {what}{submitted}",
+                text.chars().count()
+            ),
+            target.and_then(|t| t.number),
             Some(SettleKind::Action),
         )
         .await
@@ -375,8 +644,23 @@ impl Page {
     /// Fails for unusable refs and returns [`Error::Page`] when the element's
     /// content, ignoring whitespace, is not `text` afterwards.
     pub async fn fill(&self, reference: &str, text: &str) -> Result<Outcome> {
+        self.fill_in(Some(reference), None, text).await
+    }
+
+    /// Fills like [`Page::fill`], with the element named by a ref or a CSS
+    /// selector.
+    ///
+    /// # Errors
+    /// As [`Page::fill`], plus the errors of [`Page::resolve_target`].
+    pub async fn fill_in(
+        &self,
+        reference: Option<&str>,
+        selector: Option<&str>,
+        text: &str,
+    ) -> Result<Outcome> {
         let mark = self.mark();
-        let (n, object) = self.resolve(reference).await?;
+        let target = self.resolve_target(reference, selector).await?;
+        let object = target.object.clone();
         let kind = self.call_on(&object, FILL_JS, vec![json!(text)]).await?;
         let editable = kind == json!("editable");
         if editable {
@@ -392,13 +676,13 @@ impl Page {
         if squash(&got) != squash(text) {
             return Err(Error::Page(format!(
                 "fill of {} did not take: expected {text:?}, element holds {got:?}",
-                format_ref(n)
+                target.label
             )));
         }
         self.finish(
             &mark,
-            format!("filled {}", format_ref(n)),
-            Some(n),
+            format!("filled {}", target.label),
+            target.number,
             Some(SettleKind::Action),
         )
         .await
@@ -449,19 +733,33 @@ impl Page {
     /// Returns [`Error::Page`] when the element is no select or has no such
     /// option (the message lists the options).
     pub async fn select(&self, reference: &str, choice: &str) -> Result<Outcome> {
+        self.select_in(Some(reference), None, choice).await
+    }
+
+    /// Chooses an option like [`Page::select`], with the list named by a ref
+    /// or a CSS selector.
+    ///
+    /// # Errors
+    /// As [`Page::select`], plus the errors of [`Page::resolve_target`].
+    pub async fn select_in(
+        &self,
+        reference: Option<&str>,
+        selector: Option<&str>,
+        choice: &str,
+    ) -> Result<Outcome> {
         let mark = self.mark();
-        let (n, object) = self.resolve(reference).await?;
+        let target = self.resolve_target(reference, selector).await?;
         let label = self
-            .call_on(&object, SELECT_JS, vec![json!(choice)])
+            .call_on(&target.object, SELECT_JS, vec![json!(choice)])
             .await?;
         self.finish(
             &mark,
             format!(
                 "selected {} in {}",
                 label.as_str().unwrap_or(choice),
-                format_ref(n)
+                target.label
             ),
-            Some(n),
+            target.number,
             Some(SettleKind::Action),
         )
         .await
@@ -478,17 +776,29 @@ impl Page {
         modifiers: &[String],
         reference: Option<&str>,
     ) -> Result<Outcome> {
+        self.press_in(key, modifiers, reference, None).await
+    }
+
+    /// Presses a key like [`Page::press`], with the element to focus first
+    /// also nameable by a CSS `selector`.
+    ///
+    /// # Errors
+    /// As [`Page::press`], plus the errors of [`Page::resolve_target`].
+    pub async fn press_in(
+        &self,
+        key: &str,
+        modifiers: &[String],
+        reference: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<Outcome> {
         let chord = parse_chord(key, modifiers)?;
         let mark = self.mark();
-        let target = match reference {
-            Some(r) => Some(self.focus_ref(r).await?),
-            None => None,
-        };
+        let target = self.focus_named(reference, selector).await?;
         self.send_chord(&chord).await?;
         self.finish(
             &mark,
             format!("pressed {key}"),
-            target,
+            target.and_then(|t| t.number),
             Some(SettleKind::Action),
         )
         .await
@@ -499,23 +809,58 @@ impl Page {
     /// # Errors
     /// Returns [`Error::InvalidArgument`] for an unknown direction.
     pub async fn scroll(&self, opts: &ScrollOptions) -> Result<Outcome> {
+        self.scroll_in(opts, None).await
+    }
+
+    /// Scrolls like [`Page::scroll`], with the element also nameable by a CSS
+    /// `selector`. With an element and no direction it is brought into view;
+    /// with both, the element itself is scrolled by `direction`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] for an unknown direction and the
+    /// errors of [`Page::resolve_target`].
+    pub async fn scroll_in(&self, opts: &ScrollOptions, selector: Option<&str>) -> Result<Outcome> {
         let mark = self.mark();
-        let message = if let Some(r) = &opts.reference {
-            let (n, object) = self.resolve(r).await?;
-            self.call_on(
-                &object,
-                "function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }",
-                vec![],
-            )
-            .await?;
-            format!("scrolled {} into view", format_ref(n))
+        let named = opts
+            .reference
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+            || selector.is_some_and(|s| !s.trim().is_empty());
+        if let Some(direction) = opts
+            .direction
+            .as_ref()
+            .filter(|d| !DIRECTIONS.contains(&d.as_str()))
+        {
+            return Err(Error::InvalidArgument(format!(
+                "unknown scroll direction {direction:?}"
+            )));
+        }
+        let message = if named {
+            let target = self
+                .resolve_target(opts.reference.as_deref(), selector)
+                .await?;
+            match &opts.direction {
+                None => {
+                    self.call_on(&target.object, INTO_VIEW_JS, vec![]).await?;
+                    format!("scrolled {} into view", target.label)
+                }
+                Some(direction) => {
+                    let said = self
+                        .call_on(
+                            &target.object,
+                            SCROLL_ELEMENT_JS,
+                            vec![json!(direction), json!(opts.amount)],
+                        )
+                        .await?;
+                    format!(
+                        "{} (in {})",
+                        said.as_str().unwrap_or("scrolled"),
+                        target.label
+                    )
+                }
+            }
         } else {
             let direction = opts.direction.clone().unwrap_or_else(|| "down".into());
-            if !["up", "down", "left", "right", "top", "bottom"].contains(&direction.as_str()) {
-                return Err(Error::InvalidArgument(format!(
-                    "unknown scroll direction {direction:?}"
-                )));
-            }
             let script = format!(
                 "(() => {{ const dir = {}; const amt = {}; const el = document.scrollingElement || document.documentElement; const h = amt === null ? window.innerHeight * 0.8 : amt; const w = amt === null ? window.innerWidth * 0.8 : amt; let x = 0, y = 0; if (dir === 'down') y = h; else if (dir === 'up') y = -h; else if (dir === 'right') x = w; else if (dir === 'left') x = -w; else if (dir === 'top') y = -el.scrollTop; else y = el.scrollHeight; window.scrollBy({{ left: x, top: y, behavior: 'instant' }}); return 'scrolled ' + dir + ' to x=' + Math.round(window.scrollX) + ' y=' + Math.round(window.scrollY) + ' of ' + (el.scrollHeight - window.innerHeight); }})()",
                 json!(direction),
@@ -684,12 +1029,93 @@ impl Page {
     /// # Errors
     /// Propagates CDP errors.
     pub async fn screenshot(&self, full_page: bool) -> Result<Vec<u8>> {
-        let r = self
-            .call(
-                "Page.captureScreenshot",
-                json!({"format": "png", "captureBeyondViewport": full_page}),
-            )
-            .await?;
-        keys::base64_decode(r["data"].as_str().unwrap_or_default())
+        Ok(self.shot(full_page, None, None).await?.0)
+    }
+
+    /// Captures a PNG screenshot of the viewport, of the whole page
+    /// (`full_page`, cut at [`MOST_PICTURE_HEIGHT`] pixels) or of the element
+    /// named by `reference` or `selector`, and says what it shows.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when `full_page` is combined with an
+    /// element, [`Error::Page`] for an element without a box, and the errors
+    /// of [`Page::resolve_target`] and CDP.
+    pub async fn shot(
+        &self,
+        full_page: bool,
+        reference: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<(Vec<u8>, String)> {
+        let named = reference.is_some_and(|r| !r.trim().is_empty())
+            || selector.is_some_and(|s| !s.trim().is_empty());
+        if full_page && named {
+            return Err(Error::InvalidArgument(
+                "full_page and an element (ref or selector) cannot be combined; give one".into(),
+            ));
+        }
+        let mut params = json!({"format": "png"});
+        let mut said = String::new();
+        if named {
+            let target = self.resolve_target(reference, selector).await?;
+            let rect = self.call_on(&target.object, RECT_JS, vec![]).await?;
+            let field = |i: usize| rect[i].as_f64().unwrap_or(0.0);
+            if !(field(2) > 0.0 && field(3) > 0.0) {
+                return Err(Error::Page(format!(
+                    "{} has no size on the page, so there is nothing to capture",
+                    target.label
+                )));
+            }
+            params["clip"] = json!({"x": field(0), "y": field(1), "width": field(2), "height": field(3), "scale": 1});
+            params["captureBeyondViewport"] = json!(true);
+            said = format!(" of {}", target.label);
+        } else if full_page {
+            let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+            let size = metrics
+                .get("cssContentSize")
+                .or_else(|| metrics.get("contentSize"));
+            if let Some(size) = size {
+                let wide = size["width"].as_f64().unwrap_or(0.0).ceil();
+                let tall = size["height"].as_f64().unwrap_or(0.0).ceil();
+                let height = tall.min(MOST_PICTURE_HEIGHT);
+                params["clip"] =
+                    json!({"x": 0, "y": 0, "width": wide, "height": height, "scale": 1});
+                if height < tall {
+                    said = format!(" of the page, cut at {height} of {tall} pixels");
+                } else {
+                    said = " of the whole page".into();
+                }
+            }
+            params["captureBeyondViewport"] = json!(true);
+        }
+        let r = self.call("Page.captureScreenshot", params).await?;
+        let png = keys::base64_decode(r["data"].as_str().unwrap_or_default())?;
+        Ok((png, said))
+    }
+
+    /// Says where the page is after navigating to `asked`: the final address
+    /// when it differs, the HTTP status of the document when the browser
+    /// reports one, and the title, as ` (...)`; empty when nothing is known.
+    async fn arrival(&self, asked: &str) -> String {
+        let script = "(() => { const n = performance.getEntriesByType('navigation')[0]; return { url: location.href, title: document.title, status: n && n.responseStatus ? n.responseStatus : null }; })()";
+        let Ok(found) = self.eval(script).await else {
+            return String::new();
+        };
+        let url = found["url"].as_str().unwrap_or_default();
+        let title = found["title"].as_str().unwrap_or_default();
+        let mut parts: Vec<String> = Vec::new();
+        if !url.is_empty() && url != asked {
+            parts.push(format!("landed on {url}"));
+        }
+        if let Some(status) = found["status"].as_u64() {
+            parts.push(format!("HTTP {status}"));
+        }
+        if !title.is_empty() {
+            parts.push(format!("titled {title:?}"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join(", "))
+        }
     }
 }

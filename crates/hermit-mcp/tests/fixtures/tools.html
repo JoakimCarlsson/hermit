@@ -1,0 +1,76 @@
+<!doctype html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>Tools</title>
+  <style>
+    body {
+      margin: 0;
+      font: 16px sans-serif;
+    }
+
+    #box {
+      position: absolute;
+      left: 60px;
+      top: 700px;
+      width: 220px;
+      height: 90px;
+      background: #fc8;
+    }
+
+    #tall {
+      height: 1400px;
+    }
+  </style>
+</head>
+
+<body>
+  <main>
+    <h1>Tools</h1>
+    <p><a href="/tools2.html">Next page</a></p>
+    <button id="log" onclick="console.log('clicked', ++window.n)">Log</button>
+    <button id="warn" onclick="console.warn('careful now')">Warn</button>
+    <button id="fail" onclick="console.error('error-from-button')">Fail</button>
+    <button id="throw" onclick="setTimeout(() => { throw new Error('uncaught-boom'); }, 0)">Throw</button>
+    <button id="fetch"
+      onclick="fetch('/data.json?x=1').then((r) => r.json()).then((j) => { out('Fetched ' + j.name); })">Fetch</button>
+    <button id="post"
+      onclick="fetch('/echo', {method: 'POST', headers: {'Authorization': 'Bearer topsecret', 'Content-Type': 'text/plain'}, body: 'payload-123'}).then((r) => r.json()).then((j) => { out('Posted ' + j.body); })">Post</button>
+    <button id="missing" onclick="fetch('/status-404').then((r) => { out('Missing ' + r.status); })">Missing</button>
+    <button id="refused" onclick="fetch('http://127.0.0.1:1/refused').catch(() => { out('Refused'); })">Refused</button>
+    <button id="later" onclick="setTimeout(() => { out('Shown later'); }, 600)">Later</button>
+    <button id="alert" onclick="alert('hi there'); out('after alert')">Alert</button>
+    <button id="confirm" onclick="out('Confirm ' + confirm('sure?'))">Confirm</button>
+    <button id="prompt" onclick="out('Prompt ' + prompt('name?', 'dflt'))">Prompt</button>
+    <p id="result" role="status">Result: none</p>
+    <form id="form" onsubmit="return false">
+      <label for="fname">First name</label><input id="fname" type="text">
+      <label for="mail">Email</label><input id="mail" type="text">
+      <label for="size">Size</label><select id="size">
+        <option value="s">Small</option>
+        <option value="m">Medium</option>
+        <option value="l">Large</option>
+      </select>
+      <label><input id="news" type="checkbox"> Newsletter</label>
+      <label><input id="r1" name="plan" type="radio" value="free"> Free plan</label>
+      <label><input id="r2" name="plan" type="radio" value="pro"> Pro plan</label>
+    </form>
+    <div id="pane" aria-label="Pane" tabindex="0" style="width: 200px; height: 60px; overflow: auto">
+      <div style="width: 2000px; height: 20px">wide content</div>
+    </div>
+    <p id="panestate" role="status">Pane: 0</p>
+    <div id="tall"></div>
+    <div id="box" aria-label="Box">Box</div>
+  </main>
+  <script>
+    window.n = 0;
+    function out(text) {document.getElementById('result').textContent = 'Result: ' + text;}
+    console.log('hello-log', {a: 1});
+    console.info('info-line');
+    console.debug('debug-line');
+    document.getElementById('pane').addEventListener('scroll', () => {document.getElementById('panestate').textContent = 'Pane: ' + Math.round(document.getElementById('pane').scrollLeft);});
+  </script>
+</body>
+
+</html>

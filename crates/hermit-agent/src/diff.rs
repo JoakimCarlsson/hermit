@@ -212,6 +212,14 @@ pub fn hunks<S: AsRef<str>>(old: &[S], new: &[S], context: usize) -> String {
     out.join("\n")
 }
 
+/// Compares two snapshots of the same page, reporting the value change of
+/// at most one addressed control.
+///
+/// See [`compute_many`] for the rule.
+pub fn compute(old: &Rendered, new: &Rendered, target: Option<u32>) -> Diff {
+    compute_many(old, new, target.as_slice())
+}
+
 /// Compares two snapshots of the same page.
 ///
 /// The rule, in order:
@@ -219,11 +227,11 @@ pub fn hunks<S: AsRef<str>>(old: &[S], new: &[S], context: usize) -> String {
 /// 2. different layout signature (sequence of ref, role, frame, depth):
 ///    [`Diff::Hunks`] of all changed lines, or [`Diff::Full`] when the hunks
 ///    would be at least as long as the new snapshot;
-/// 3. same signature: only the line of `target` (the control the action
-///    addressed) may be reported, as its new line with a `+` prefix, when its
-///    text (value, checked state, name) changed; anything else, such as a
-///    ticking clock, is [`Diff::Unchanged`].
-pub fn compute(old: &Rendered, new: &Rendered, target: Option<u32>) -> Diff {
+/// 3. same signature: only the lines of `targets` (the controls the action
+///    addressed) may be reported, as their new lines with a `+` prefix, when
+///    their text (value, checked state, name) changed; anything else, such as
+///    a ticking clock, is [`Diff::Unchanged`].
+pub fn compute_many(old: &Rendered, new: &Rendered, targets: &[u32]) -> Diff {
     if old.url != new.url {
         return Diff::Full(new.text());
     }
@@ -241,14 +249,11 @@ pub fn compute(old: &Rendered, new: &Rendered, target: Option<u32>) -> Diff {
             Diff::Full(snapshot)
         };
     }
-    let Some(target) = target else {
-        return Diff::Unchanged;
-    };
     let changed: Vec<String> = old
         .lines
         .iter()
         .zip(&new.lines)
-        .filter(|(o, n)| o.ref_id == target && o.text != n.text)
+        .filter(|(o, n)| targets.contains(&o.ref_id) && o.text != n.text)
         .map(|(_, n)| format!("+{}", n.text))
         .collect();
     if changed.is_empty() {
