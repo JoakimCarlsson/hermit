@@ -135,6 +135,12 @@ impl Browser {
         self.host.as_ref()
     }
 
+    /// Whether the connection to the browser is gone; it never comes back, so
+    /// the owner has to connect again.
+    pub fn is_closed(&self) -> bool {
+        self.cdp.is_closed()
+    }
+
     /// What the pages and tool calls of the connection share.
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.shared

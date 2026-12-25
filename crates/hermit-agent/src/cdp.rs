@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::error::{Error, Result};
 
@@ -220,6 +221,16 @@ struct Frame<'a> {
     session_id: Option<&'a str>,
 }
 
+/// Websocket settings of a browser connection: messages of any size. The
+/// browser puts a whole answer, such as the body of a large script, into one
+/// frame, and a frame over the library's default limit of 16 MiB would end
+/// the connection.
+fn socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(None)
+        .max_frame_size(None)
+}
+
 impl Cdp {
     /// Connects to the browser behind `endpoint` and starts the reader and
     /// writer tasks.
@@ -229,7 +240,12 @@ impl Cdp {
     /// fails.
     pub async fn connect(endpoint: &str) -> Result<Cdp> {
         let url = resolve_endpoint(endpoint).await?;
-        let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
+        let (ws, _) = tokio_tungstenite::connect_async_with_config(
+            url.as_str(),
+            Some(socket_config()),
+            false,
+        )
+        .await?;
         let (mut sink, mut stream) = ws.split();
         let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<Message>();
         let inner = Inner::new(Box::new(SocketTransport { outgoing }));
@@ -271,6 +287,12 @@ impl Cdp {
     /// Subscribes to every event of every session.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
+    }
+
+    /// Whether the connection is gone; it never comes back, and every later
+    /// command fails with [`Error::Closed`].
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
     }
 
     /// Sends a command and waits for its result.
