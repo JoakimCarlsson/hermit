@@ -428,6 +428,27 @@ fn first_page_socket(
     tungstenite::connect(url).unwrap().0
 }
 
+/// The CEF runtime decodes H.264 and AAC, so it is the codec-enabled build of
+/// `scripts/fetch-cef.sh` and not the official one that cef-dll-sys would fetch.
+#[test]
+fn runtime_decodes_h264_and_aac() {
+    let profile = ScratchProfile::new("codecs");
+    let helper = Helper::spawn(options(Mode::Headless, &profile)).unwrap();
+    let mut socket = first_page_socket(helper.cdp_port());
+    let supported = cdp_call(
+        &mut socket,
+        1,
+        "Runtime.evaluate",
+        serde_json::json!({
+            "expression": "MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"')",
+            "returnByValue": true
+        }),
+    );
+    drop(socket);
+    helper.shutdown().unwrap();
+    assert_eq!(supported["result"]["value"], true, "{supported}");
+}
+
 /// A persistent cookie set a few seconds before the helper is killed with
 /// SIGKILL is still in the profile afterwards, because the helper flushes the
 /// cookie store every few seconds instead of leaving it to Chromium's 30-second

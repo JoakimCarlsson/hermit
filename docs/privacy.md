@@ -1,6 +1,6 @@
 # Privacy defaults
 
-The `hermit` helper embeds stock CEF (Chromium 158). Left alone, an idle
+The `hermit` helper embeds unpatched CEF (Chromium 158). Left alone, an idle
 Chromium talks to its vendor within a fraction of a second of starting. hermit
 turns that off by default, using only switches, features, preferences and
 environment variables that unmodified CEF supports. Nothing is patched.
@@ -230,7 +230,8 @@ Not redacted: page content in screenshots and results, and secrets inside
 ## How to re-measure
 
 ```sh
-export CARGO_TARGET_DIR=build CEF_PATH=$HOME/.cache/hermit/cef
+make cef
+export CARGO_TARGET_DIR=build CEF_PATH=$HOME/.cache/hermit/hermit-cef
 cargo build -p hermit-engine --examples --bins
 build/debug/examples/netlog_hosts                      # defaults, 45 s on about:blank
 build/debug/examples/netlog_hosts --allow-vendor-services

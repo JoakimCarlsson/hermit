@@ -46,10 +46,10 @@ pub fn helper_in(dir: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Environment variable that names a directory holding another CEF runtime
-/// (for example the codec-enabled build of `make cef-codecs`). The helper
-/// is started with it first in `LD_LIBRARY_PATH`, which beats the runpath the
-/// binary was linked with, so `libcef.so` is taken from there.
+/// Environment variable that names a directory holding another CEF runtime of
+/// the same version, on Linux. The helper is started with it first in
+/// `LD_LIBRARY_PATH`, which beats the runpath the binary was linked with, so
+/// `libcef.so` is taken from there.
 pub const CEF_DIR_ENV: &str = "HERMIT_CEF_DIR";
 
 /// Returns `LD_LIBRARY_PATH` with `dir` in front of the `existing` value.

@@ -9,13 +9,13 @@ Framework (CEF), using the [`cef`](https://crates.io/crates/cef) crate
 | Item | Value |
 | --- | --- |
 | crates | `cef` and `cef-dll-sys`, `=158.1.1` (full version `158.1.1+158.0.7`) |
-| CEF build | `158.0.7` (`cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal`) |
+| CEF build | `158.0.7` (`cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_<platform>_minimal`), with the H.264 and AAC codecs, from [`JoakimCarlsson/hermit-cef`](https://github.com/JoakimCarlsson/hermit-cef) |
 | Chromium | 158.0.8127.108 |
 
 The pin lives in the root `Cargo.toml` under `[workspace.dependencies]`. The
-`=` requirement fixes the crate, and the crate fixes the CEF build: the
-`cef-dll-sys` build script downloads exactly the CEF build the crate version
-declares, and `archive.json` in the extracted directory is checked against it.
+`=` requirement fixes the crate, and the crate fixes the CEF version.
+`scripts/fetch-cef.sh` pins the release and the SHA-256 of each platform's
+archive, and fails when its version is not the one in `Cargo.lock`.
 (Cargo ignores the `+158.0.7` build metadata in a requirement, so the pin is
 written without it; only one crate release has the version `158.1.1`.)
 
@@ -25,38 +25,41 @@ The runtime is never in git or in the repository tree. It lives in the user
 cache:
 
 ```
-~/.cache/hermit/cef/<cef-version>/cef_linux_x86_64/
+~/.cache/hermit/hermit-cef/<cef-version>/cef_linux_x86_64/
     libcef.so  icudtl.dat  resources.pak  chrome_100_percent.pak
     chrome_200_percent.pak  v8_context_snapshot.bin  locales/  ...
-~/.cache/hermit/cef/<cef-version>/cef_binary_..._minimal.tar.bz2   (download)
 ```
 
-(about 1.6 GB extracted plus the 325 MB archive, which may be deleted). The
-root is `$CEF_PATH`; the `Makefile` exports `CEF_PATH=$(HOME)/.cache/hermit/cef`
-unless you set it.
+(about 560 MB). The root is `$CEF_PATH`; the `Makefile` exports
+`CEF_PATH=$(HOME)/.cache/hermit/hermit-cef` unless you set it.
 
 ## How it is fetched
 
-The cef-rs build script (`cef-dll-sys/build.rs`, using `download-cef`) does the
-download, verifies it and extracts it, then compiles CEF's C++ wrapper
-(`libcef_dll_wrapper`) with CMake and Ninja. hermit adds no download code.
+`scripts/fetch-cef.sh` downloads the archive, checks its SHA-256 and unpacks it
+in the layout of the cef-rs build script (`cef-dll-sys/build.rs`). That script
+then finds the runtime in `$CEF_PATH`, downloads nothing, and compiles CEF's
+C++ wrapper (`libcef_dll_wrapper`) with CMake and Ninja.
 
 ```sh
-make cef     # cargo build -p cef-dll-sys, with CEF_PATH exported
+make cef     # scripts/fetch-cef.sh, then cargo build -p cef-dll-sys
 ```
 
 `make cef` is a no-op when the runtime is present and fetches it when it is
 missing. `make build`, `make test` and `make lint` depend on it, so they work
-on a clean machine (needs network, `cmake`, `ninja` and a C++ compiler such as
-clang for the first build). Without `make`:
+on a clean machine (needs network, `curl`, `cmake`, `ninja` and a C++ compiler
+such as clang for the first build). Without `make`:
 
 ```sh
-export CEF_PATH=$HOME/.cache/hermit/cef CARGO_TARGET_DIR=build
+export CEF_PATH=$HOME/.cache/hermit/hermit-cef CARGO_TARGET_DIR=build
+bash scripts/fetch-cef.sh
 cargo build -p hermit-engine
 ```
 
-Without `CEF_PATH` the build script would download into cargo's `OUT_DIR`
-inside `build/`; always use the Makefile or export the variable.
+Run the script before cargo: with nothing in `$CEF_PATH`, or without the
+variable, cef-dll-sys downloads the official build, which plays no H.264. The
+script refuses to replace another build it finds in `$CEF_PATH`; the test
+`runtime_decodes_h264_and_aac` fails on the official one. A project that
+depends on `hermit-engine` has to run the script itself to get the codecs.
 
 The cef-rs build also copies the runtime files next to the built binaries in
 `build/<profile>/` (a convenience copy, also inside the git-ignored `build/`).
@@ -68,7 +71,7 @@ The cef-rs build also copies the runtime files next to the built binaries in
 1. **Linking.** `crates/hermit-engine/build.rs` reads the CEF directory that
    cef-dll-sys publishes (`DEP_CEF_DLL_WRAPPER_CEF_DIR`) and bakes two runpath
    entries into the executables: the absolute CEF directory in
-   `~/.cache/hermit/cef/...` and `$ORIGIN` (for the convenience copy). The
+   `~/.cache/hermit/hermit-cef/...` and `$ORIGIN` (for the convenience copy). The
    dynamic loader therefore finds `libcef.so` wherever the binary is moved, as
    long as the cache directory stays put.
 2. **Resources.** At start-up the helper reads `/proc/self/maps` to learn where
@@ -87,11 +90,14 @@ If the cache directory is moved after a build, either rebuild or set
 
 1. Edit the two `=` requirements (`cef`, `cef-dll-sys`) in the root
    `Cargo.toml`.
-2. `cargo update -p cef -p cef-dll-sys`, then `make cef` to fetch the new CEF
-   build (the directory name follows the new CEF version).
+2. Publish that CEF version from
+   [`hermit-cef`](https://github.com/JoakimCarlsson/hermit-cef), which takes
+   about a day to build. Then `cargo update -p cef -p cef-dll-sys`, set the
+   release and its checksums in `scripts/fetch-cef.sh`, and run `make cef` to
+   fetch it (the directory name follows the new CEF version).
 3. Fix any API changes (all CEF code is under `crates/hermit-engine/src/host/`),
    run `make lint test`, and update the table above.
-4. Old runtimes under `~/.cache/hermit/cef/` can be deleted.
+4. Old runtimes under `~/.cache/hermit/hermit-cef/` can be deleted.
 
 ## macOS and Windows
 
@@ -293,10 +299,11 @@ the next section).
 
 Video that does not play in the helper has had two causes.
 
-1. **The official CEF build has no proprietary codecs.** The prebuilt
-   distribution the `cef` crate downloads (`cef-builds.spotifycdn.com`, built
-   without `proprietary_codecs`/`ffmpeg_branding=Chrome`, see CEF issue 3559)
-   cannot decode H.264 or AAC, and plays no HLS. Measured on the pinned build
+1. **The official CEF build has no proprietary codecs.** The CEF project's
+   prebuilt distribution (`cef-builds.spotifycdn.com`, built without
+   `proprietary_codecs`/`ffmpeg_branding=Chrome`, see CEF issue 3559), which
+   the `cef` crate downloads by itself, cannot decode H.264 or AAC, and plays
+   no HLS. hermit uses a codec-enabled build instead. Measured on Linux x64
    with test media made by `ffmpeg`:
 
    | Format | `canPlayType` / `MediaSource.isTypeSupported` | Official build | Codec build |
@@ -315,31 +322,23 @@ Video that does not play in the helper has had two causes.
    the site itself; it fits this cause.) There is no
    switch or separate `libffmpeg.so` to add the codecs: on Linux `libcef.so`
    links FFmpeg statically, and Electron's or Discord's `libffmpeg.so` files
-   are for their own Chromium builds. A codec-enabled distribution of the same
-   CEF build (158.0.7, Chromium 158.0.8127.108, `proprietary_codecs=true
-   ffmpeg_branding="Chrome"`) is published by
-   [`anomalyco/cef-builds`](https://github.com/anomalyco/cef-builds), a
-   third-party GitHub Actions build (not by the CEF project); its `args.gn` is
-   next to the archive. Verified here: all rows above marked "plays" play with
-   it, with the unmodified `hermit` binary and no rebuild, since the CEF
-   version is identical.
+   are for their own Chromium builds. `make cef` therefore installs a
+   distribution of the same, unpatched CEF source (158.0.7, Chromium
+   158.0.8127.108) compiled with `proprietary_codecs=true
+   ffmpeg_branding="Chrome"`, on every platform, and the release archives ship
+   it. It is built by GitHub Actions in
+   [`JoakimCarlsson/hermit-cef`](https://github.com/JoakimCarlsson/hermit-cef),
+   which publishes the `args.gn` next to each archive. Playback was tested on
+   Linux x64 only.
 
-   ```sh
-   make cef-codecs                      # download, sha256-check, unpack to ~/.cache/hermit/cef-codecs/158.0.7
-   HERMIT_CEF_DIR=~/.cache/hermit/cef-codecs/158.0.7 hermit ...
-   ```
+   H.264, AAC and HEVC are patent-encumbered in many countries: whoever ships
+   the runtime is responsible for the licences.
 
-   `make cef-codecs` pins the archive's SHA-256, which is the one the release
-   publishes, so it detects corruption, not a malicious release. The launcher
-   (`hermit_engine::launcher`, hence `hermit-mcp` and Oryn) turns
-   `HERMIT_CEF_DIR` into the first entry of the helper's `LD_LIBRARY_PATH`,
-   which beats the runpath baked into the binary, so `libcef.so` and its
-   resources come from there; started by hand, set `LD_LIBRARY_PATH` yourself.
-   Using the build is opt-in because it is third-party and because H.264, AAC
-   and HEVC are patent-encumbered in many countries: whoever ships it is
-   responsible for the licences. A first-party alternative is a Chromium/CEF
-   source build with those GN args (about half a day of CPU), which hermit does
-   not do.
+   On Linux, `HERMIT_CEF_DIR` runs the helper with another runtime of the same
+   version, without a rebuild: the launcher (`hermit_engine::launcher`, hence
+   `hermit-mcp` and Oryn) puts it first in the helper's `LD_LIBRARY_PATH`,
+   which beats the runpath baked into the binary. Started by hand, set
+   `LD_LIBRARY_PATH` yourself.
 2. **Autoplay policy.** Chromium rejects an unmuted `play()` without a user
    gesture with `NotAllowedError`, and the helper has no user. The helper now
    passes `--autoplay-policy=no-user-gesture-required` (also with

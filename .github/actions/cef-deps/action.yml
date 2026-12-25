@@ -1,5 +1,5 @@
 name: CEF build dependencies
-description: Installs what the cef-dll-sys build needs (CMake, Ninja, a C++ compiler) and restores the CEF runtime cache in $CEF_PATH.
+description: Installs what the cef-dll-sys build needs (CMake, Ninja, a C++ compiler) and the codec-enabled CEF runtime in $CEF_PATH, from the cache when it is there.
 
 runs:
   using: composite
@@ -13,5 +13,6 @@ runs:
     - uses: actions/cache@v6
       with:
         path: .cef
-        key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-        restore-keys: cef-${{ runner.os }}-${{ runner.arch }}-
+        key: hermit-cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-cef.sh') }}
+    - shell: bash
+      run: bash scripts/fetch-cef.sh
