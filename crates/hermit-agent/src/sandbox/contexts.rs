@@ -334,6 +334,7 @@ async fn open_page(env: &Env, held: &Reservation, tab: Option<&str>) -> Result<S
                 .ok_or_else(|| Error::Page("newContext: the browser made no context".into()))
         })
         .await?;
+    refuse_without_monitor(&base).await?;
     let size = size_of(&held.wanted);
     let made = cdp
         .send(
@@ -352,6 +353,56 @@ async fn open_page(env: &Env, held: &Reservation, tab: Option<&str>) -> Result<S
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| Error::Page("newPage: the browser made no page".into()))
+}
+
+/// Refuses to open one more browser window while the desktop has no monitor, as
+/// when the screen is asleep: Chromium places a new window next to the last one
+/// and crashes when the screen it is on has no size. The first window is safe.
+/// A browser that cannot tell its screens is let through.
+///
+/// # Errors
+/// [`Error::Page`] when no monitor is on and a browser window is open already.
+async fn refuse_without_monitor(base: &Page) -> Result<()> {
+    let Ok(found) = base.call("Emulation.getScreenInfos", json!({})).await else {
+        return Ok(());
+    };
+    if has_monitor(&found) || !has_window(base.cdp()).await? {
+        return Ok(());
+    }
+    Err(Error::Page(
+        "newPage: no monitor is on, and the browser cannot open a second window without one; wake the screen or run the browser headless".into(),
+    ))
+}
+
+/// Whether an `Emulation.getScreenInfos` answer has a screen with a size.
+fn has_monitor(found: &Value) -> bool {
+    let Some(screens) = found["screenInfos"].as_array() else {
+        return true;
+    };
+    screens
+        .iter()
+        .any(|screen| screen["availWidth"] != 0 && screen["availHeight"] != 0)
+}
+
+/// Whether any page lives in a browser window of its own, unlike the first page
+/// of a hermit helper.
+///
+/// # Errors
+/// Why the browser could not list its pages.
+async fn has_window(cdp: &Cdp) -> Result<bool> {
+    let listed = cdp.send(None, "Target.getTargets", json!({})).await?;
+    let targets = listed["targetInfos"].as_array().into_iter().flatten();
+    for target in targets.filter(|target| target["type"] == "page") {
+        let window = json!({ "targetId": target["targetId"] });
+        if cdp
+            .send(None, "Browser.getWindowForTarget", window)
+            .await
+            .is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Gives `page` the screen, user agent, languages and time zone of its context.

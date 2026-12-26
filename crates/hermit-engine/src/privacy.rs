@@ -146,12 +146,11 @@ pub fn disable_features_value(private: bool, windowless: bool) -> String {
 
 /// Returns the Chromium switches for the browser process.
 ///
-/// `has_display` tells whether an X server is reachable. Headless mode always
-/// uses Ozone's headless platform: on X11 every browser context gets a desktop
-/// window, and Chromium crashes opening the second one while the X server has
-/// no monitor, as when the screen is asleep. The other modes use X11 when it is
-/// reachable, and offscreen mode falls back to the headless platform. Without
-/// an X server the GPU process is pointed at SwiftShader, as ANGLE would
+/// `has_display` tells whether an X server is reachable. Only window mode uses
+/// X11; headless and offscreen mode always use Ozone's headless platform: on X11
+/// every browser context gets a desktop window, and Chromium crashes opening the
+/// second one while the X server has no monitor, as when the screen is asleep.
+/// Without an X server the GPU process is pointed at SwiftShader, as ANGLE would
 /// otherwise try to open an X display and the GPU process would exit
 /// repeatedly. The privacy switches are left out when
 /// `options.allow_vendor_services` is set.
@@ -183,14 +182,14 @@ pub fn browser_switches(options: &CliOptions, has_display: bool) -> Vec<Switch> 
     if let Some(path) = &options.net_log {
         switches.push(("log-net-log", Some(path.to_string_lossy().into_owned())));
     }
-    if has_display && options.mode != crate::cli::Mode::Headless {
-        switches.push(("ozone-platform", Some("x11".into())));
-    } else if options.mode != crate::cli::Mode::Window {
+    if options.mode != crate::cli::Mode::Window {
         switches.push(("ozone-platform", Some("headless".into())));
         if !has_display {
             switches.push(("use-angle", Some("swiftshader".into())));
             switches.push(("enable-unsafe-swiftshader", None));
         }
+    } else if has_display {
+        switches.push(("ozone-platform", Some("x11".into())));
     }
     switches
 }
@@ -342,14 +341,20 @@ mod tests {
             mode: Mode::Offscreen,
             ..CliOptions::default()
         };
+        let offscreen_displayed = browser_switches(&offscreen, true);
         assert_eq!(
-            find(&browser_switches(&offscreen, true), "ozone-platform"),
-            Some(&Some("x11".to_string()))
+            find(&offscreen_displayed, "ozone-platform"),
+            Some(&Some("headless".to_string()))
         );
+        assert_eq!(find(&offscreen_displayed, "use-angle"), None);
         let window = CliOptions {
             mode: Mode::Window,
             ..CliOptions::default()
         };
+        assert_eq!(
+            find(&browser_switches(&window, true), "ozone-platform"),
+            Some(&Some("x11".to_string()))
+        );
         let windowed = browser_switches(&window, false);
         assert_eq!(find(&windowed, "ozone-platform"), None);
         assert_eq!(find(&windowed, "use-angle"), None);

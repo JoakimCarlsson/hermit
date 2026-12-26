@@ -33,7 +33,9 @@ impl Config {
 
     /// A configuration for windowless browsers with hermit's defaults: the privacy and
     /// background-service switches, muted audio, and the X11 or headless Ozone platform
-    /// depending on whether `DISPLAY` is set.
+    /// depending on whether `DISPLAY` is set. X11 shares the clipboard with the desktop;
+    /// the helper's windowless modes never use it, because browser contexts made over CDP
+    /// crash on it while no monitor is on, and embedded pages use profiles instead.
     #[must_use]
     pub fn windowless(cache_dir: impl Into<PathBuf>) -> Self {
         let options = crate::cli::CliOptions {
@@ -43,7 +45,10 @@ impl Config {
         let has_display = std::env::var_os("DISPLAY").is_some();
         let switches = crate::privacy::browser_switches(&options, has_display)
             .into_iter()
-            .map(|(name, value)| (name.to_string(), value))
+            .map(|(name, value)| match name {
+                "ozone-platform" if has_display => (name.to_string(), Some("x11".to_string())),
+                _ => (name.to_string(), value),
+            })
             .collect();
         Self {
             cache_dir: cache_dir.into(),
