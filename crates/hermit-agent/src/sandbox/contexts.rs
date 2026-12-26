@@ -6,12 +6,15 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, OnceCell};
 
 use super::script::{Env, State};
 use crate::browser::Browser;
+use crate::cdp::Cdp;
 use crate::error::{Error, Result};
 use crate::page::Page;
 
@@ -27,6 +30,9 @@ static CONTEXTS_MADE: AtomicU64 = AtomicU64::new(0);
 /// Held while a window is opened, closed or disposed with its context: the
 /// browser crashes when one is closed while another is being made.
 static WINDOW_WORK: Mutex<()> = Mutex::const_new(());
+
+/// How long to wait for a closed page to be gone.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// A screen a page emulates.
 #[derive(Clone, Debug, PartialEq)]
@@ -397,6 +403,42 @@ async fn emulate(page: &Page, wanted: &Wanted, locale: &str, timezone: &str) -> 
     Ok(())
 }
 
+/// Closes the target `id` and waits until the browser reports it destroyed, at
+/// most [`CLOSE_WAIT`]. `Target.closeTarget` answers before the page is gone,
+/// and disposing the context of a page still closing crashes the helper when
+/// the next context is made.
+async fn close_window(cdp: &Cdp, id: &str) {
+    let mut events = cdp.subscribe();
+    let _ = cdp
+        .send(
+            None,
+            "Target.setDiscoverTargets",
+            json!({ "discover": true }),
+        )
+        .await;
+    let closed = cdp
+        .send(None, "Target.closeTarget", json!({ "targetId": id }))
+        .await;
+    if closed.is_err() {
+        return;
+    }
+    let destroyed = async {
+        loop {
+            match events.recv().await {
+                Ok(event)
+                    if event.method == "Target.targetDestroyed"
+                        && event.params["targetId"] == id =>
+                {
+                    break;
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_WAIT, destroyed).await;
+}
+
 /// Closes the page `id` a context made, through the host or by closing its
 /// target, and forgets it.
 async fn close_target(browser: &Browser, id: &str, shown: bool) {
@@ -405,10 +447,7 @@ async fn close_target(browser: &Browser, id: &str, shown: bool) {
         let owned = id.to_string();
         let _ = tokio::task::spawn_blocking(move || host.close_context_page(&owned, shown)).await;
     } else if let Ok(page) = browser.page(Some(id)).await {
-        let _ = page
-            .cdp()
-            .send(None, "Target.closeTarget", json!({ "targetId": id }))
-            .await;
+        close_window(page.cdp(), id).await;
     }
     browser.release(id);
 }
