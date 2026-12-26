@@ -111,6 +111,7 @@ impl Fixture {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let hits = thread_hits.clone();
                         std::thread::spawn(move || serve(stream, port, &hits));
                     }

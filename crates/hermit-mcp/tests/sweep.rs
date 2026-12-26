@@ -4,6 +4,7 @@
 mod common;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use common::{McpClient, ToolReply, base_url, helper_path, profile_path};
 use serde_json::{Value, json};
@@ -64,6 +65,20 @@ impl Sweep {
     fn status(&mut self, prefix: &str) -> String {
         let reply = self.ok("grep", json!({"pattern": prefix, "over": "text"}));
         reply.text.lines().nth(1).unwrap_or_default().to_string()
+    }
+
+    /// Waits until a response names the finished download `path`: `first`, or
+    /// a later one when the browser announced the download after `first`.
+    ///
+    /// # Panics
+    /// Panics when no response names it within ten seconds.
+    fn wait_for_download(&mut self, first: ToolReply, path: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut reply = first;
+        while !reply.text.contains(path) {
+            assert!(Instant::now() < deadline, "{}", reply.text);
+            reply = self.ok("scroll", json!({"direction": "top"}));
+        }
     }
 }
 
@@ -315,11 +330,7 @@ fn reading_and_page_tools() {
     let download = s.find("link \"Download note\"");
     let clicked = s.ok("click", json!({"ref": download}));
     let saved = s.profile.join("dl").join("note.txt");
-    assert!(
-        clicked.text.contains(&saved.display().to_string()),
-        "{}",
-        clicked.text
-    );
+    s.wait_for_download(clicked, &saved.display().to_string());
     assert_eq!(
         std::fs::read_to_string(saved)
             .expect("downloaded file")

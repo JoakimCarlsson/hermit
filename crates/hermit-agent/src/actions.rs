@@ -73,10 +73,10 @@ const HUMAN_SCROLL_JS: &str = "async function() { this.scrollIntoView({ block: '
 const INTO_VIEW_JS: &str = "function() { this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }";
 
 /// Scrolls an element's own content: `(direction, amount)`, a page-sized
-/// step (80 %) when the amount is `null`; when the offset moved, waits (at
-/// most 500 ms) for the element's `scroll` event so the page's handlers have
-/// run, then says where it ended.
-const SCROLL_ELEMENT_JS: &str = "async function(dir, amt) { const scrolled = new Promise((r) => { this.addEventListener('scroll', () => r(), { once: true }); setTimeout(r, 500); }); const before = this.scrollLeft + ':' + this.scrollTop; const by = amt === null ? (dir === 'left' || dir === 'right' ? this.clientWidth : this.clientHeight) * 0.8 : amt; if (dir === 'top') this.scrollTo({ top: 0, behavior: 'instant' }); else if (dir === 'bottom') this.scrollTo({ top: this.scrollHeight, behavior: 'instant' }); else if (dir === 'up') this.scrollBy({ top: -by, behavior: 'instant' }); else if (dir === 'left') this.scrollBy({ left: -by, behavior: 'instant' }); else if (dir === 'right') this.scrollBy({ left: by, behavior: 'instant' }); else this.scrollBy({ top: by, behavior: 'instant' }); if (this.scrollLeft + ':' + this.scrollTop !== before) await scrolled; return 'scrolled ' + dir + ' to x=' + Math.round(this.scrollLeft) + ' y=' + Math.round(this.scrollTop) + ' of ' + (this.scrollHeight - this.clientHeight); }";
+/// step (80 %) when the amount is `null`; when the offset moved, waits for the
+/// element's `scroll` event (at most 3 s, as a busy machine draws frames late)
+/// so the page's handlers have run, then says where it ended.
+const SCROLL_ELEMENT_JS: &str = "async function(dir, amt) { const scrolled = new Promise((r) => { this.addEventListener('scroll', () => r(), { once: true }); setTimeout(r, 3000); }); const before = this.scrollLeft + ':' + this.scrollTop; const by = amt === null ? (dir === 'left' || dir === 'right' ? this.clientWidth : this.clientHeight) * 0.8 : amt; if (dir === 'top') this.scrollTo({ top: 0, behavior: 'instant' }); else if (dir === 'bottom') this.scrollTo({ top: this.scrollHeight, behavior: 'instant' }); else if (dir === 'up') this.scrollBy({ top: -by, behavior: 'instant' }); else if (dir === 'left') this.scrollBy({ left: -by, behavior: 'instant' }); else if (dir === 'right') this.scrollBy({ left: by, behavior: 'instant' }); else this.scrollBy({ top: by, behavior: 'instant' }); if (this.scrollLeft + ':' + this.scrollTop !== before) await scrolled; return 'scrolled ' + dir + ' to x=' + Math.round(this.scrollLeft) + ' y=' + Math.round(this.scrollTop) + ' of ' + (this.scrollHeight - this.clientHeight); }";
 
 /// The page rectangle of an element as `[x, y, width, height]`.
 const RECT_JS: &str = "function() { const r = this.getBoundingClientRect(); return [r.x + window.scrollX, r.y + window.scrollY, r.width, r.height]; }";

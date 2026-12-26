@@ -180,6 +180,7 @@ fn serve_pages(listener: TcpListener, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
                 let mut buffer = [0u8; 2048];
                 let _ = stream.read(&mut buffer);
                 let _ = stream.write_all(response.as_bytes());
