@@ -143,11 +143,14 @@ platform with the helper, `hermit-mcp` and the CEF runtime laid out this way.
   (`/tmp` by default). Socket paths are limited to about 100 bytes, so a
   custom `TMPDIR` must be short.
 * Window mode uses X11 (`--ozone-platform=x11`, XWayland on a Wayland session)
-  when `DISPLAY` is set. Headless and offscreen mode use windowless rendering;
-  without `DISPLAY` they select Ozone's headless platform and software GL
+  when `DISPLAY` is set, and so does offscreen mode, which draws windowless.
+  Headless mode always selects Ozone's headless platform, as offscreen mode
+  does without `DISPLAY`: on X11 every browser context opens a desktop window,
+  and Chromium crashes opening the second one while the X server has no monitor
+  (a sleeping screen). Without `DISPLAY` both also use software GL
   (`--use-angle=swiftshader --enable-unsafe-swiftshader`; ANGLE would otherwise
   try to open an X display and the GPU process would exit over and over, with
-  no WebGL).
+  no WebGL); with it, headless mode keeps the GPU.
 * Context menus: in headless and offscreen mode CEF has no window to show its
   default menu in, so the client's context menu handler empties the menu
   model. The page still receives its own `contextmenu` event. Window mode keeps
@@ -182,10 +185,9 @@ platform with the helper, `hermit-mcp` and the CEF runtime laid out this way.
 Only the helper's first tab is created by the helper itself, as a windowless
 (off-screen rendered) browser. CDP's `Target.createTarget` is different: CEF's
 Chrome runtime answers it with an ordinary top-level browser window (tab strip,
-address bar, about 2500x1300 on the owner's screen) and, with `DISPLAY` set
-(`--ozone-platform=x11`), that window appears on the desktop. With Ozone's
-headless platform the window is not shown, but the tab then never produces a
-frame (`Page.captureScreenshot` hangs), so that is no fix.
+address bar, about 2500x1300 on the owner's screen). In offscreen mode with
+`DISPLAY` set (`--ozone-platform=x11`) that window appears on the desktop. With
+Ozone's headless platform, which headless mode always uses, it is not shown.
 
 What works: a popup of a windowless browser goes through the client's
 `on_before_popup`, where the helper supplies a windowless `WindowInfo`, its own
