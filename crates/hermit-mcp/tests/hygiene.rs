@@ -3,8 +3,23 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::{Chromium, McpClient, base_url, helper_path, page_ids, process_alive, profile_path};
 use serde_json::json;
+
+/// Lists the browser's page ids once they equal `expected`, or as they are after
+/// 5 s: `Target.closeTarget` answers before the closed tab leaves the list.
+fn settled_page_ids(endpoint: &str, expected: &[String]) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ids = page_ids(endpoint);
+        if ids == expected || Instant::now() >= deadline {
+            return ids;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// With `--cdp`, tabs the server opened are closed at exit while the tab the browser already had survives.
 #[test]
@@ -30,7 +45,7 @@ fn attach_mode_closes_only_its_own_tabs() {
         page_ids(&chromium.endpoint)
     );
     assert!(client.finish(), "server exits on stdin EOF");
-    assert_eq!(page_ids(&chromium.endpoint), before);
+    assert_eq!(settled_page_ids(&chromium.endpoint, &before), before);
 }
 
 /// A server that only attached, listed tabs and navigated leaves every tab open.
