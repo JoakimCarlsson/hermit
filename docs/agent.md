@@ -372,6 +372,7 @@ page.read({format, selector, max_chars} | format) -> string
 page.url()  page.text()  page.evaluate(js)  -> JSON value
 page.pdf(path?)                          -> path
 page.downloads()                         -> array of paths
+page.waitForPopup({timeout})             -> the page of a popup this page opened, with `id` and `close()`
 browser.tabs(all?)  browser.adopt(id)  browser.open(url)  browser.close(id)  browser.select(id)  browser.page(id)
 log(...)                                 console.log is an alias
 ```
@@ -391,6 +392,12 @@ counts as a synchronisation point and clears the owed wait; a `waitFor` that
 is already true does not settle at all. Changes made through `evaluate` are
 not waited for. `page.snapshot()` is interactive unless called with
 `{interactive: false}`.
+
+A popup (a tab opened by `window.open` or a `target=_blank` link) does not move
+`page` while the script runs. `page.waitForPopup()` after the click that opens
+it (default timeout 10 s, maximum 60 s) returns its page. A popup still open
+when the script ends becomes the active tab if its opener is the active one;
+the answer names it (`popup opened: ...`, or the `popups` key of the JSON).
 
 Limits: one **wall-clock budget** covers the whole script (default 30 s,
 `RunOptions::budget`, `timeout_ms` in the tool): an interrupt handler stops
@@ -507,7 +514,8 @@ tool accepts an optional `tab` (tab id); every action tool an optional `diff`.
 
 A `Browser` owns the tabs its own connection created (`tab_open`, the
 sandbox's `browser.open`, the blank tab made when a tool needs a tab and none
-is active) and the tabs it took over with `Browser::adopt`. Nothing else is
+is active), the tabs it took over with `Browser::adopt` and the popups its tabs
+open. Nothing else is
 visible to it: `tabs` lists owned tabs only (`all_tabs` lists every tab, with
 `TabInfo::owned`), and `page`, `select` and `close` refuse a tab it does not
 own with `Error::InvalidArgument`, so several connections to one browser,

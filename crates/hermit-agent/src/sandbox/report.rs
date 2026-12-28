@@ -36,6 +36,8 @@ pub struct Report {
     pub recipe: Option<String>,
     /// The folder of the recording the run made, when it started one.
     pub recording: Option<String>,
+    /// What happened to popups during the run.
+    pub popups: Vec<String>,
 }
 
 impl Report {
@@ -78,8 +80,8 @@ impl RunOutcome {
     }
 
     /// The JSON answer: `ok`, `value`, `error`, `checks`, `passed`, `failed`,
-    /// `logs`, `steps`, `ms`, `recipe` and `recording`, as text cut to a
-    /// size an agent can read.
+    /// `logs`, `steps`, `ms`, `recipe` and `recording`, and `popups` when any
+    /// opened or closed, as text cut to a size an agent can read.
     #[must_use]
     pub fn render_json(&self) -> String {
         let checks: Vec<Value> = self
@@ -88,7 +90,7 @@ impl RunOutcome {
             .iter()
             .map(|check| json!({ "name": check.name, "ok": check.ok, "detail": check.detail }))
             .collect();
-        shape_answer(&json!({
+        let mut answer = json!({
             "ok": self.ok(),
             "value": self.value.clone().unwrap_or(Value::Null),
             "error": self.error,
@@ -100,7 +102,11 @@ impl RunOutcome {
             "ms": self.elapsed_ms,
             "recipe": self.report.recipe,
             "recording": self.report.recording,
-        }))
+        });
+        if !self.report.popups.is_empty() {
+            answer["popups"] = json!(self.report.popups);
+        }
+        shape_answer(&answer)
     }
 }
 

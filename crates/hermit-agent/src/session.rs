@@ -116,8 +116,39 @@ impl ToolSet {
     }
 
     /// Runs a tool for the session `caller` and keeps what the session's
-    /// recording made of the call, which is the step.
+    /// recording made of the call, which is the step. The answer tells which
+    /// popups opened or closed since the last one, except inside a script,
+    /// whose own answer tells it.
     pub(crate) async fn call_kept(
+        &self,
+        caller: &Caller,
+        name: &str,
+        args: Value,
+    ) -> (Result<ToolResponse>, Option<Step>) {
+        let browser = self.browser();
+        if browser.holds_popups() {
+            return self.call_recorded(caller, name, args).await;
+        }
+        drop(browser.hold_popups().await);
+        let (result, step) = self.call_recorded(caller, name, args).await;
+        if browser.holds_popups() {
+            return (result, step);
+        }
+        let notices = browser.popup_notices().await;
+        if notices.is_empty() {
+            return (result, step);
+        }
+        let note = notices.join("\n");
+        let result = match result {
+            Ok(response) => Ok(with_note(response, &note)),
+            Err(error) => Err(Error::Page(format!("{error}\n{note}"))),
+        };
+        (result, step)
+    }
+
+    /// Runs a tool for the session `caller` under the origin restriction and
+    /// writes it to the recordings.
+    async fn call_recorded(
         &self,
         caller: &Caller,
         name: &str,

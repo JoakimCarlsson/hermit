@@ -56,12 +56,12 @@ call returns an `isError` result and the next call tries again.
 
 On exit (stdin reaches end of file, SIGINT or SIGTERM arrives, or the HTTP
 server stops) the server first **closes the tabs it opened**: those made by
-`tab_open`, by `browser.open` in a `run` script, and the blank tab made when a
-browser had none. Then it shuts the helper down (and kills it if it does not
-exit in time). Tabs the server did not open are never closed: with `--cdp` the
-tabs that were already open in your browser, tabs a page opened by itself and
-tabs adopted with `tab_adopt` stay as they were, and the browser keeps
-running.
+`tab_open`, by `browser.open` in a `run` script, the blank tab made when a
+browser had none, and the popups those tabs opened. Then it shuts the helper
+down (and kills it if it does not exit in time). Other tabs are never closed:
+with `--cdp` the tabs that were already open in your browser, tabs adopted with
+`tab_adopt` and the popups of adopted tabs stay as they were, and the browser
+keeps running.
 
 ### Sessions and tabs
 
@@ -76,11 +76,17 @@ the tabs of the user:
 * `tab_list` shows the session's own tabs. `tab_list` with `all: true` also
   shows every other tab, marked `~`.
 * A tool given a `tab` the session does not own, and `tab_close` of one,
-  fail with an error naming `tab_adopt`. Tabs a page opens itself (popups) are
-  not owned either.
+  fail with an error naming `tab_adopt`.
+* A tab that a page of the session opens itself (a popup, a `target=_blank`
+  link) belongs to the session too. The answer of the call says
+  `popup opened: tab <id>, from tab <id>`, and the popup becomes the active tab
+  when its opener was. When it closes, its opener is active again and the next
+  answer says `popup closed: ...`. While a `run` script works, popups stay in
+  the background; `page.waitForPopup()` gives the script the popup's page.
 * `tab_adopt` (`browser.adopt(id)` in `run`) takes over an existing tab, for
   instance the logged-in tab of your own browser, and makes it active. An
-  adopted tab is never closed by hermit.
+  adopted tab is never closed by hermit. Tabs it had opened before are not
+  taken over with it.
 * When a session ends, the tabs it opened are closed. For stdio that is the end
   of the process. Over HTTP, `initialize` without an `Mcp-Session-Id` header
   returns a new id in that header; send it with every later request to work in

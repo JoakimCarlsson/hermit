@@ -74,6 +74,10 @@
       press: (key, o) => inv('press', Object.assign({ tab, key }, Array.isArray(o) ? { modifiers: o } : (o || {}))),
       scroll: (o) => inv('scroll', Object.assign({ tab }, opts(o, 'direction'))),
       waitFor: (o, extra) => inv('wait_for', Object.assign({ tab }, opts(o, 'text'), timeoutOf(extra))),
+      waitForPopup: async (o) => {
+        const { id } = await inv('wait_popup', Object.assign({ tab }, timeoutOf(o)));
+        return Object.assign(handle(id, null), { id, close: () => invoke('close', { id }) });
+      },
       snapshot: (o) => inv('snapshot', Object.assign({ tab }, o || {})),
       find: (o) => inv('find', Object.assign({ tab }, o || {})),
       url: () => inv('url', { tab }),

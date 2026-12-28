@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -36,7 +37,26 @@ pub struct TabInfo {
 const WINDOWLESS_TABS_SWITCH: &str = "--hermit-windowless-tabs";
 
 /// How long to wait for the tab a `window.open` created.
-const WINDOWLESS_OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const WINDOWLESS_OPEN_WAIT: Duration = Duration::from_secs(5);
+
+/// Pause between two looks for a popup.
+const POPUP_LOOK: Duration = Duration::from_millis(50);
+
+/// Start of the address of a tab a connection opens for itself with
+/// `window.open`, which tells every connection that the tab is no popup of the
+/// page it came from; a nonce follows it.
+const OWN_TAB_URL: &str = "about:blank#hermit-tab-";
+
+/// The most popup notices kept for the next tool answer.
+const MOST_NOTICES: usize = 8;
+
+/// A popup that is not the active tab yet and was not told of.
+struct Popup {
+    /// Target id of the popup.
+    id: String,
+    /// Whether a script received it from `waitForPopup`.
+    taken: bool,
+}
 
 /// Tab bookkeeping.
 #[derive(Default)]
@@ -55,6 +75,162 @@ struct BrowserState {
     /// Whether every page of the connection counts as owned, as for a
     /// browser an embedder hosts.
     owns_all: bool,
+    /// The tab that opened each popup this connection took over, by the
+    /// target id of the popup.
+    openers: HashMap<String, String>,
+    /// Ids of tabs opened from another tab that are no popups of this
+    /// connection: those another connection opened for itself, and those a
+    /// tab had opened before it was adopted.
+    foreign: HashSet<String>,
+    /// Popups waiting to become active and to be told of, oldest first.
+    fresh: Vec<Popup>,
+    /// How many [`Hold`]s keep popups from becoming active.
+    holds: usize,
+    /// What happened to popups since the last tool answer.
+    notices: Vec<String>,
+}
+
+impl BrowserState {
+    /// Whether this connection owns tab `id` (created, adopted or hosted it).
+    fn owns(&self, id: &str) -> bool {
+        self.owns_all || self.created.iter().any(|c| c == id) || self.adopted.contains(id)
+    }
+
+    /// Keeps `text` for the next tool answer, dropping the oldest notice when
+    /// there are too many.
+    fn note(&mut self, text: String) {
+        if self.notices.len() == MOST_NOTICES {
+            self.notices.remove(0);
+        }
+        self.notices.push(text);
+    }
+
+    /// Takes over the tabs in `targets` that a tab of this connection opened.
+    /// A popup is owned the way its opener is, so it is closed at the end only
+    /// when its opener is.
+    ///
+    /// A tab that cannot reach its opener and has no address yet may be one a
+    /// connection opens for itself, so it is left for a later look.
+    fn take_popups(&mut self, targets: &[Value]) {
+        for target in targets {
+            let (Some(id), Some(opener)) =
+                (target["targetId"].as_str(), target["openerId"].as_str())
+            else {
+                continue;
+            };
+            let url = target["url"].as_str().unwrap_or_default();
+            let unclear = url.is_empty() && target["canAccessOpener"] != true;
+            if unclear
+                || url.starts_with(OWN_TAB_URL)
+                || !self.owns(opener)
+                || self.owns(id)
+                || self.foreign.contains(id)
+            {
+                continue;
+            }
+            if self.created.iter().any(|c| c == opener) {
+                self.created.push(id.to_string());
+            } else {
+                self.adopted.insert(id.to_string());
+            }
+            self.openers.insert(id.to_string(), opener.to_string());
+            self.fresh.push(Popup {
+                id: id.to_string(),
+                taken: false,
+            });
+        }
+    }
+
+    /// The tab to make active after `gone` closed: the nearest of its openers
+    /// that is owned and in `live`, else the first owned tab in `live`.
+    fn successor(&self, gone: &str, live: &[String]) -> Option<String> {
+        let usable = |id: &str| id != gone && self.owns(id) && live.iter().any(|l| l == id);
+        std::iter::successors(self.openers.get(gone), |id| self.openers.get(*id))
+            .find(|id| usable(id))
+            .or_else(|| live.iter().find(|id| usable(id)))
+            .cloned()
+    }
+
+    /// Replaces an active tab that is no longer in `live`, and tells of it
+    /// when it was a popup.
+    fn replace_gone_active(&mut self, live: &[String]) {
+        let gone = match &self.active {
+            Some(active) if live.contains(active) => return,
+            Some(active) => active.clone(),
+            None => String::new(),
+        };
+        self.active = self.successor(&gone, live);
+        if let (true, Some(now)) = (self.openers.contains_key(&gone), &self.active) {
+            let text = format!("popup closed: tab {gone}; the active tab is {now}");
+            self.note(text);
+        }
+    }
+
+    /// Makes the waiting popups in `live` active, each when its opener is the
+    /// active tab, and tells of them; does nothing while popups are held.
+    fn show_popups(&mut self, live: &[String]) {
+        if self.holds > 0 {
+            return;
+        }
+        for popup in std::mem::take(&mut self.fresh) {
+            let id = popup.id;
+            if !live.contains(&id) {
+                continue;
+            }
+            let opener = self.openers.get(&id).cloned().unwrap_or_default();
+            let place = if self.active.as_ref() == Some(&opener) {
+                self.active = Some(id.clone());
+                "it is now the active tab"
+            } else {
+                "pass tab to act on it"
+            };
+            self.note(format!(
+                "popup opened: tab {id}, from tab {opener}; {place}"
+            ));
+        }
+    }
+}
+
+/// Keeps popups from becoming active until dropped, so that what runs meanwhile
+/// stays on its tab.
+pub(crate) struct Hold {
+    /// The tabs of the connection.
+    state: Arc<Mutex<BrowserState>>,
+}
+
+impl Drop for Hold {
+    /// Lets popups become active again.
+    fn drop(&mut self) {
+        lock(&self.state).holds -= 1;
+    }
+}
+
+/// Starts a task noting the tabs that connections open for themselves, so that
+/// they are never taken for popups.
+///
+/// # Errors
+/// Fails when the browser does not report its targets.
+async fn follow_own_tabs(cdp: &Cdp, state: Arc<Mutex<BrowserState>>) -> Result<()> {
+    let mut rx = cdp.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let info = &event.params["targetInfo"];
+                    if let (Some(url), Some(id)) = (info["url"].as_str(), info["targetId"].as_str())
+                        && url.starts_with(OWN_TAB_URL)
+                    {
+                        lock(&state).foreign.insert(id.to_string());
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+    cdp.send(None, "Target.setDiscoverTargets", json!({"discover": true}))
+        .await?;
+    Ok(())
 }
 
 /// Starts a task feeding the browser's download events into `downloads`.
@@ -84,6 +260,9 @@ pub struct Browser {
     host: Option<Arc<dyn PageHost>>,
     /// What the pages and tool calls of the connection share.
     shared: Arc<Shared>,
+    /// Held while the first tab is made, so that calls running side by side
+    /// share one.
+    first_tab: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Browser {
@@ -101,12 +280,15 @@ impl Browser {
         let cdp = Cdp::connect(endpoint).await?;
         let downloads = Arc::new(Downloads::new(downloads::default_dir()));
         follow_downloads(&cdp, downloads.clone());
+        let state = Arc::new(Mutex::new(BrowserState::default()));
+        follow_own_tabs(&cdp, state.clone()).await?;
         Ok(Browser {
             cdp,
-            state: Arc::new(Mutex::new(BrowserState::default())),
+            state,
             downloads,
             host: None,
             shared: Arc::new(Shared::new()),
+            first_tab: Arc::default(),
         })
     }
 
@@ -126,6 +308,7 @@ impl Browser {
             downloads,
             host: Some(host),
             shared: Arc::new(Shared::with_host(true)),
+            first_tab: Arc::default(),
         };
         (browser, feed)
     }
@@ -294,36 +477,57 @@ impl Browser {
         if !self.helper_opens_windowless_tabs().await {
             return None;
         }
-        let before = self.page_targets().await.ok()?;
-        let known: Vec<String> = before
-            .iter()
-            .filter_map(|t| t["targetId"].as_str().map(str::to_string))
-            .collect();
-        let opener = known.first()?;
-        let mut created = self.cdp.subscribe();
-        self.cdp
-            .send(None, "Target.setDiscoverTargets", json!({"discover": true}))
+        let targets = self.page_targets().await.ok()?;
+        let opener = targets.first()?["targetId"].as_str()?;
+        let url = format!("{OWN_TAB_URL}{}", crate::tools::nonce());
+        let mut events = self.cdp.subscribe();
+        self.evaluate_once(
+            opener,
+            &format!("void window.open('{url}', '_blank', 'noopener')"),
+        )
+        .await?;
+        let wait = async {
+            loop {
+                match events.recv().await {
+                    Ok(ev) if ev.params["targetInfo"]["url"] == url.as_str() => {
+                        return ev.params["targetInfo"]["targetId"]
+                            .as_str()
+                            .map(str::to_string);
+                    }
+                    Err(RecvError::Closed) => return None,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                }
+            }
+        };
+        let made = tokio::time::timeout(WINDOWLESS_OPEN_WAIT, wait)
             .await
-            .ok()?;
+            .ok()
+            .flatten()?;
+        let _ = self
+            .evaluate_once(&made, "history.replaceState(null, '', 'about:blank')")
+            .await;
+        Some(made)
+    }
+
+    /// Evaluates `js` in the page `target` over a session of its own, owned or
+    /// not; `None` when the page cannot be reached.
+    async fn evaluate_once(&self, target: &str, js: &str) -> Option<()> {
         let attached = self
             .cdp
             .send(
                 None,
                 "Target.attachToTarget",
-                json!({"targetId": opener, "flatten": true}),
+                json!({"targetId": target, "flatten": true}),
             )
             .await
             .ok()?;
-        let session = attached["sessionId"].as_str()?.to_string();
-        let opened = self
+        let session = attached["sessionId"].as_str()?;
+        let done = self
             .cdp
             .send(
-                Some(&session),
+                Some(session),
                 "Runtime.evaluate",
-                json!({
-                    "expression": "void window.open('about:blank', '_blank', 'noopener')",
-                    "userGesture": true,
-                }),
+                json!({"expression": js, "userGesture": true}),
             )
             .await;
         let _ = self
@@ -334,37 +538,12 @@ impl Browser {
                 json!({"sessionId": session}),
             )
             .await;
-        opened.ok()?;
-        let wait = async {
-            loop {
-                match created.recv().await {
-                    Ok(ev)
-                        if ev.method == "Target.targetCreated"
-                            && ev.session_id.is_none()
-                            && ev.params["targetInfo"]["type"] == "page" =>
-                    {
-                        let info = &ev.params["targetInfo"];
-                        let url = info["url"].as_str().unwrap_or_default();
-                        let id = info["targetId"].as_str()?;
-                        if !url.starts_with("devtools://") && !known.iter().any(|k| k == id) {
-                            return Some(id.to_string());
-                        }
-                    }
-                    Err(RecvError::Closed) => return None,
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
-                }
-            }
-        };
-        tokio::time::timeout(WINDOWLESS_OPEN_WAIT, wait)
-            .await
-            .ok()
-            .flatten()
+        done.ok().map(|_| ())
     }
 
     /// Whether this connection owns tab `id` (created or adopted it).
     fn owns(&self, id: &str) -> bool {
-        let state = lock(&self.state);
-        state.owns_all || state.created.iter().any(|c| c == id) || state.adopted.contains(id)
+        lock(&self.state).owns(id)
     }
 
     /// Refuses tab `id` unless this connection owns it.
@@ -381,14 +560,81 @@ impl Browser {
     }
 
     /// Takes over the existing tab `id` (exact or unique prefix) and makes
-    /// it active. An adopted tab is not closed when the connection ends.
+    /// it active. An adopted tab is not closed when the connection ends. Tabs
+    /// it opens from now on are taken over too; those it opened before are not.
     ///
     /// # Errors
     /// Returns [`Error::NotFound`] for an unknown tab.
     pub async fn adopt(&self, id: &str) -> Result<Page> {
         let target = self.resolve_id(id).await?;
-        lock(&self.state).adopted.insert(target.clone());
+        if !self.owns(&target) {
+            let targets = self.page_targets().await?;
+            let earlier = targets
+                .iter()
+                .filter(|t| t["openerId"] == target.as_str())
+                .filter_map(|t| t["targetId"].as_str().map(str::to_string));
+            let mut state = lock(&self.state);
+            state.foreign.extend(earlier);
+            state.adopted.insert(target.clone());
+        }
         self.select(&target).await
+    }
+
+    /// Takes over the popups opened so far and keeps them, and those opened
+    /// later, from becoming active until the result is dropped.
+    pub(crate) async fn hold_popups(&self) -> Hold {
+        lock(&self.state).holds += 1;
+        let hold = Hold {
+            state: self.state.clone(),
+        };
+        if self.host.is_none() {
+            let _ = self.tabs().await;
+        }
+        hold
+    }
+
+    /// Whether a [`Hold`] is alive, as while a script runs.
+    pub(crate) fn holds_popups(&self) -> bool {
+        lock(&self.state).holds > 0
+    }
+
+    /// Takes over the popups opened so far, makes them active unless they are
+    /// held, and gives what happened to popups since the last time.
+    pub(crate) async fn popup_notices(&self) -> Vec<String> {
+        if self.host.is_none() {
+            let _ = self.tabs().await;
+        }
+        std::mem::take(&mut lock(&self.state).notices)
+    }
+
+    /// Waits at most `timeout` for a popup of tab `opener` that was neither
+    /// told of nor taken yet, and takes it.
+    ///
+    /// # Errors
+    /// Returns [`Error::Page`] when none opens in time.
+    pub(crate) async fn take_popup(&self, opener: &str, timeout: Duration) -> Result<String> {
+        let end = Instant::now() + timeout;
+        loop {
+            self.tabs().await?;
+            {
+                let mut state = lock(&self.state);
+                let BrowserState { fresh, openers, .. } = &mut *state;
+                let found = fresh.iter_mut().find(|popup| {
+                    !popup.taken && openers.get(&popup.id).is_some_and(|from| from == opener)
+                });
+                if let Some(popup) = found {
+                    popup.taken = true;
+                    return Ok(popup.id.clone());
+                }
+            }
+            if Instant::now() >= end {
+                return Err(Error::Page(format!(
+                    "waitForPopup: no popup opened within {} ms",
+                    timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(POPUP_LOOK).await;
+        }
     }
 
     /// Ids of the tabs this connection created that were not closed since.
@@ -397,9 +643,10 @@ impl Browser {
     }
 
     /// Closes every tab this connection created and returns how many were
-    /// closed. Tabs that were open before the connection, or that a page
-    /// opened by itself, are left alone. Tabs already gone are skipped.
+    /// closed, popups of those tabs included. Tabs that were open before the
+    /// connection are left alone. Tabs already gone are skipped.
     pub async fn close_created(&self) -> usize {
+        let _ = self.tabs().await;
         let ids = {
             let mut state = lock(&self.state);
             state.adopted.clear();
@@ -461,6 +708,7 @@ impl Browser {
                 }
             }
             None => {
+                let _making = self.first_tab.lock().await;
                 let active = lock(&self.state).active.clone();
                 match active {
                     Some(a) => a,
@@ -520,8 +768,9 @@ impl Browser {
         self.list(true).await
     }
 
-    /// Lists the open tabs, only the owned ones unless `all`; the active tab
-    /// falls back to the first owned live tab when it is gone.
+    /// Lists the open tabs, only the owned ones unless `all`. Popups of owned
+    /// tabs are taken over first; an active tab that is gone is replaced by
+    /// the tab that opened it, else by the first owned one.
     ///
     /// # Errors
     /// Propagates CDP errors.
@@ -533,12 +782,11 @@ impl Browser {
             .filter_map(|t| t["targetId"].as_str().map(str::to_string))
             .collect();
         state.pages.retain(|id, _| live.contains(id));
-        let owned = |state: &BrowserState, id: &str| {
-            state.owns_all || state.created.iter().any(|c| c == id) || state.adopted.contains(id)
-        };
-        if state.active.as_ref().is_none_or(|a| !live.contains(a)) {
-            state.active = live.iter().find(|id| owned(&state, id)).cloned();
+        if !state.owns_all {
+            state.take_popups(&targets);
         }
+        state.replace_gone_active(&live);
+        state.show_popups(&live);
         let active = state.active.clone();
         Ok(targets
             .iter()
@@ -546,9 +794,12 @@ impl Browser {
                 let id = t["targetId"].as_str().unwrap_or_default().to_string();
                 TabInfo {
                     active: active.as_deref() == Some(id.as_str()),
-                    owned: owned(&state, &id),
+                    owned: state.owns(&id),
                     title: t["title"].as_str().unwrap_or_default().to_string(),
-                    url: t["url"].as_str().unwrap_or_default().to_string(),
+                    url: match t["url"].as_str().unwrap_or_default() {
+                        url if url.starts_with(OWN_TAB_URL) => "about:blank".to_string(),
+                        url => url.to_string(),
+                    },
                     id,
                 }
             })
@@ -619,13 +870,14 @@ impl Browser {
         Ok(page)
     }
 
-    /// Closes tab `id`; when it was active the first remaining owned tab
-    /// becomes active.
+    /// Closes tab `id`; when it was active the tab that opened it becomes
+    /// active, else the first remaining owned tab.
     ///
     /// # Errors
     /// Returns [`Error::NotFound`] for an unknown tab and
     /// [`Error::InvalidArgument`] for a tab this connection does not own.
     pub async fn close(&self, id: &str) -> Result<()> {
+        let live: Vec<String> = self.tabs().await?.into_iter().map(|tab| tab.id).collect();
         let target = self.resolve_id(id).await?;
         self.require_owned(&target)?;
         self.cdp
@@ -637,7 +889,7 @@ impl Browser {
             state.created.retain(|id| *id != target);
             state.adopted.remove(&target);
             if state.active.as_deref() == Some(target.as_str()) {
-                state.active = None;
+                state.active = state.successor(&target, &live);
             }
         }
         self.tabs().await?;

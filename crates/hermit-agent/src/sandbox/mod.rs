@@ -67,6 +67,12 @@ const MAX_SLEEP_MS: f64 = 10_000.0;
 /// The most lines a script may log.
 const MOST_LOGS: usize = 200;
 
+/// How long `waitForPopup` waits when the script names no time.
+const POPUP_WAIT: Duration = Duration::from_secs(10);
+
+/// The longest `waitForPopup` waits.
+const MOST_POPUP_WAIT: Duration = Duration::from_secs(60);
+
 /// Script defining `page`, `browser`, `log`, `sleep`, `check`, `parallel` and
 /// `setTimeout` on top of the native bridge.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -110,7 +116,6 @@ pub struct RunOutcome {
     /// Final diff of the active page versus before the script.
     pub outcome: Option<Outcome>,
     /// Milliseconds the script took.
-    /// Milliseconds the script took.
     pub elapsed_ms: u64,
     /// The checks, steps and recipe of the run, for the JSON answer.
     pub report: Report,
@@ -136,6 +141,7 @@ impl RunOutcome {
             (None, Some(v)) => out.push(format!("result: {v}")),
             (None, None) => out.push("result: null".to_string()),
         }
+        out.extend(self.report.popups.iter().cloned());
         if !self.logs.is_empty() {
             out.push("logs:".to_string());
             out.extend(self.logs.iter().map(|l| format!("  {l}")));
@@ -325,6 +331,16 @@ async fn direct(
         "select" => {
             browser.select(arg_str(args, "id")?).await?;
             Ok(Value::Null)
+        }
+        "wait_popup" => {
+            let opener = browser.page(tab).await?;
+            let timeout = args
+                .get("timeout")
+                .and_then(Value::as_u64)
+                .map_or(POPUP_WAIT, Duration::from_millis)
+                .min(MOST_POPUP_WAIT);
+            let id = browser.take_popup(opener.id(), timeout).await?;
+            Ok(json!({ "id": id }))
         }
         _ => {
             let page = browser.page(tab).await?;
@@ -684,6 +700,9 @@ async fn execute(
 /// `return` a JSON-serialisable value. In scope: `page` (active tab),
 /// `browser`, `log(...)`, `sleep(ms)`, `setTimeout`. See `docs/agent.md` for the API.
 ///
+/// Popups the script's tabs open stay in the background while it runs and
+/// become active when it ends.
+///
 /// Budget, memory and script errors are reported in
 /// [`RunOutcome::error`], not as `Err`; the final diff is still attached.
 ///
@@ -694,6 +713,7 @@ pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<Ru
     let page = browser.page(tab.as_deref()).await?;
     let mark = page.mark();
     let start_tab = page.id().to_string();
+    let hold = browser.hold_popups().await;
     let logs = Arc::new(Mutex::new(Vec::new()));
     let clock = Clock::new(opts.budget);
     let env = Env {
@@ -710,6 +730,12 @@ pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<Ru
     );
     let joined = tokio::task::spawn_blocking(move || handle.block_on(execute(e, s, o, l, c))).await;
     contexts::close_all(&env).await;
+    drop(hold);
+    let popups = if browser.holds_popups() {
+        Vec::new()
+    } else {
+        browser.popup_notices().await
+    };
     let raw = joined.map_err(|e| Error::Script(format!("sandbox thread failed: {e}")))?;
     let elapsed = clock.start.elapsed();
     let (value, error) = match raw {
@@ -730,6 +756,7 @@ pub async fn run(browser: &Browser, script: &str, opts: RunOptions) -> Result<Ru
             api_used: env.script.used.load(Ordering::SeqCst) || !state.contexts.is_empty(),
             recipe: None,
             recording: None,
+            popups,
         }
     };
     Ok(RunOutcome {
