@@ -39,6 +39,9 @@ const WINDOWLESS_TABS_SWITCH: &str = "--hermit-windowless-tabs";
 /// How long to wait for the tab a `window.open` created.
 const WINDOWLESS_OPEN_WAIT: Duration = Duration::from_secs(5);
 
+/// How long to wait for a closed page to be gone.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// Pause between two looks for a popup.
 const POPUP_LOOK: Duration = Duration::from_millis(50);
 
@@ -880,14 +883,23 @@ impl Browser {
         let live: Vec<String> = self.tabs().await?.into_iter().map(|tab| tab.id).collect();
         let target = self.resolve_id(id).await?;
         self.require_owned(&target)?;
-        self.cdp
-            .send(None, "Target.closeTarget", json!({"targetId": target}))
-            .await?;
+        {
+            let mut state = lock(&self.state);
+            state.fresh.retain(|popup| popup.id != target);
+        }
+        if self.host.is_some() {
+            self.cdp
+                .send(None, "Target.closeTarget", json!({"targetId": target}))
+                .await?;
+        } else {
+            close_window(&self.cdp, &target).await?;
+        }
         {
             let mut state = lock(&self.state);
             state.pages.remove(&target);
             state.created.retain(|id| *id != target);
             state.adopted.remove(&target);
+            state.foreign.insert(target.clone());
             if state.active.as_deref() == Some(target.as_str()) {
                 state.active = state.successor(&target, &live);
             }
@@ -895,4 +907,33 @@ impl Browser {
         self.tabs().await?;
         Ok(())
     }
+}
+
+/// Closes the target `id` and waits until the browser reports it destroyed, at
+/// most [`CLOSE_WAIT`]. `Target.closeTarget` answers before the page is gone:
+/// the tab would still be listed, and disposing the context of a page still
+/// closing crashes the helper when the next context is made.
+///
+/// # Errors
+/// Fails when the browser refuses to close the target.
+pub(crate) async fn close_window(cdp: &Cdp, id: &str) -> Result<()> {
+    let mut events = cdp.subscribe();
+    cdp.send(None, "Target.closeTarget", json!({ "targetId": id }))
+        .await?;
+    let destroyed = async {
+        loop {
+            match events.recv().await {
+                Ok(event)
+                    if event.method == "Target.targetDestroyed"
+                        && event.params["targetId"] == id =>
+                {
+                    break;
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_WAIT, destroyed).await;
+    Ok(())
 }
